@@ -55,16 +55,30 @@ in a code comment in `PeriodResolver.mudaWaKawaida()`.
 
 ## The UI
 
-The design idea: the app's whole colour identity *is* today's liturgical colour — the same
-way a priest's vestments change with the calendar. Everything (background glow, card borders,
-nav bar accents, the little wax-seal badge) derives from a single `LiturgicalColor` and
-animates smoothly as you browse. Scripture citations are set in serif type on a near-black,
-parchment-toned card — meant to feel like an open missal rather than a generic list app.
+Rebuilt from scratch as a printed *ordo* rather than a glowing app screen — the plain
+typewritten booklet a sacristan keeps, listing which readings belong to which day. No card
+fills, no radial glow, no rounded corners anywhere (`ui/theme/Theme.kt` sets every shape to
+0dp). A real missal marks its place with one ribbon, not a coloured wash across the whole
+page, so that's the one place `LiturgicalColor` shows at full strength: a flat 5dp bar down
+the trailing edge of every screen (`ui/components/LedgerPage.kt`). Everywhere else the colour
+is a thin rule or a small mark.
+
+Typography is inverted from a conventional app pairing: serif is reserved for the big date
+numeral and the day's headline only; every structural label (eyebrows, meta lines, nav,
+the "NAKILI" copy prompt) is set in tracked-out monospace, like a typewritten index; reading
+citations sit in plain sans for single-line legibility. Each reading is a numbered ordo row
+with a boxed siglum — **I** / **R** / **II** / **Al** / **Ev** — the same shorthand a printed
+missal already uses for Lectio I, Responsorium, Lectio II, Alleluia, and the Gospel, instead
+of an icon set (`ui/components/ReadingRow.kt`). Rows are separated by hairline rules, never
+by background tint.
 
 - **Leo** (Home) — today, at a glance.
-- **Kalenda** — browse any date (day-by-day arrows + a full date picker), same rendering.
-- **Watakatifu** — searchable sanctoral calendar.
-- **Mipangilio** — the two region toggles.
+- **Kalenda** — browse any date (day-by-day text nav + a full date picker), same rendering.
+- **Watakatifu** — a searchable sanctoral ledger; search is an underline field, not a boxed one.
+- **Mipangilio** — the two region toggles, as hairline-divided settings sections.
+
+The bottom nav is a flat four-tab strip with a single hairline rule above it — no filled
+pill indicator, just a small liturgical-colour square over the active tab's label.
 
 Citations are tap-to-copy (the dataset stores references, not the passage text itself, so
 there's nothing to "expand" — copying makes it one paste away from a Bible app).

@@ -1,47 +1,46 @@
 package com.willykez.misale.ui.theme
 
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
 import com.willykez.misale.core.LiturgicalColor
 
 /**
- * The whole app is themed around a single idea: the liturgical colour of *today* IS the
- * app's accent colour. Everything — the hero card, the nav bar glow, the reading-card
- * borders — derives from whichever LiturgicalColor the resolver returns, so the app
- * visually changes its mood with the calendar, the way vestments do in church.
- *
- * That idea now works in two registers: a near-black "night vestment" dark theme, and a
- * warm-paper "open missal" light theme. Screens should never reach for a hardcoded colour —
- * always MaterialTheme.colorScheme.background / onBackground / onSurfaceVariant — so both
- * adapt automatically.
+ * MISALE, redrawn: not a glowing screen but a printed *ordo* — the plain typewritten
+ * booklet a sacristan keeps listing which readings belong to which day. No glass, no
+ * radial glow, no soft-tinted rounded cards. Square corners, hairline rules, and a
+ * single flat ribbon of the day's liturgical colour along the trailing edge — the way
+ * a real missal marks its place with one ribbon rather than tinting every page.
  */
 
 /** User-facing choice, persisted via SettingsStore; SYSTEM follows the device setting. */
 enum class ThemeMode(val label: String) {
     SYSTEM("Fuata Mfumo"),
-    LIGHT("Mwanga"),
-    DARK("Giza")
+    LIGHT("Karatasi"),
+    DARK("Wino")
 }
 
-// --- Dark palette: near-black base, gives every season's colour room to glow ---
-val DarkBackground = Color(0xFF120F1A)
-val DarkSurface = Color(0xFF1B1726)
-val DarkOnBackground = Color(0xFFF6EFE1)       // warm parchment text
-val DarkOnSurfaceVariant = Color(0xFFCFC6B8)
+// --- "Wino" (ink) — a cool blue-black slate ground, not the old warm near-black-purple ---
+val InkGround = Color(0xFF14171B)
+val InkSurface = Color(0xFF1B1F24)
+val InkText = Color(0xFFEDE9DC)
+val InkTextDim = Color(0xFF8D949B)
+val InkRule = Color(0xFF31373E)
 
-// --- Light palette: warm paper base, ink-toned text — an open missal in daylight ---
-val LightBackground = Color(0xFFFBF6EA)
-val LightSurface = Color(0xFFF1E7D3)
-val LightOnBackground = Color(0xFF231D2E)      // deep plum-ink, not pure black
-val LightOnSurfaceVariant = Color(0xFF5D5568)
+// --- "Karatasi" (paper) — bone ledger paper with blue-black ink, not warm parchment ---
+val PaperGround = Color(0xFFEFEBDD)
+val PaperSurface = Color(0xFFE6E1D0)
+val PaperText = Color(0xFF181B1F)
+val PaperTextDim = Color(0xFF5A6067)
+val PaperRule = Color(0xFFC5BFAA)
 
 fun seasonAccent(color: LiturgicalColor): Color = Color(color.hex)
-
-fun seasonAccentSoft(color: LiturgicalColor): Color = seasonAccent(color).copy(alpha = 0.16f)
 
 @Composable
 fun isDarkThemeActive(mode: ThemeMode): Boolean = when (mode) {
@@ -50,35 +49,44 @@ fun isDarkThemeActive(mode: ThemeMode): Boolean = when (mode) {
     ThemeMode.DARK -> true
 }
 
+/** Square corners, full stop — the one deliberate geometry rule for this redesign. */
+val LedgerShapes = Shapes(
+    extraSmall = RoundedCornerShape(0.dp),
+    small = RoundedCornerShape(0.dp),
+    medium = RoundedCornerShape(0.dp),
+    large = RoundedCornerShape(0.dp),
+    extraLarge = RoundedCornerShape(0.dp)
+)
+
 @Composable
 fun MisaleTheme(accent: LiturgicalColor, darkTheme: Boolean, content: @Composable () -> Unit) {
     val accentColor = seasonAccent(accent)
     val scheme = if (darkTheme) {
         darkColorScheme(
             primary = accentColor,
-            onPrimary = DarkOnBackground,
+            onPrimary = InkText,
             secondary = accentColor,
-            background = DarkBackground,
-            onBackground = DarkOnBackground,
-            surface = DarkSurface,
-            onSurface = DarkOnBackground,
-            surfaceVariant = DarkSurface,
-            onSurfaceVariant = DarkOnSurfaceVariant,
-            outline = DarkOnSurfaceVariant.copy(alpha = 0.3f)
+            background = InkGround,
+            onBackground = InkText,
+            surface = InkSurface,
+            onSurface = InkText,
+            surfaceVariant = InkSurface,
+            onSurfaceVariant = InkTextDim,
+            outline = InkRule
         )
     } else {
         lightColorScheme(
             primary = accentColor,
-            onPrimary = LightBackground,
+            onPrimary = PaperGround,
             secondary = accentColor,
-            background = LightBackground,
-            onBackground = LightOnBackground,
-            surface = LightSurface,
-            onSurface = LightOnBackground,
-            surfaceVariant = LightSurface,
-            onSurfaceVariant = LightOnSurfaceVariant,
-            outline = LightOnSurfaceVariant.copy(alpha = 0.35f)
+            background = PaperGround,
+            onBackground = PaperText,
+            surface = PaperSurface,
+            onSurface = PaperText,
+            surfaceVariant = PaperSurface,
+            onSurfaceVariant = PaperTextDim,
+            outline = PaperRule
         )
     }
-    MaterialTheme(colorScheme = scheme, typography = MisaleTypography, content = content)
+    MaterialTheme(colorScheme = scheme, typography = MisaleTypography, shapes = LedgerShapes, content = content)
 }
