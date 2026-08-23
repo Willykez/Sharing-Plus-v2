@@ -1,0 +1,4 @@
+<resources>
+    <!-- Mirrors md_light_background from ui/theme/Color.kt -->
+    <color name="window_background">#F9FAF4</color>
+</resources>
