@@ -65,8 +65,13 @@ object ScriptureReferenceParser {
         "Ufunuo" to "Ufunuo wa Yohana",
         "Jon" to "Yona",
         "Wimbo wa Kutoka" to "Kutoka",
-        "Yoshua bin Sira (Sira)" to "Sira",
         "Yoshua bin Sira" to "Sira",
+    )
+
+    // Aliases where the parenthetical gloss sits INSIDE the book name rather
+    // than trailing the whole reference -- see parse()'s handling above.
+    private val embeddedParenAliases = mapOf(
+        "Yoshua bin Sira (Sira)" to "Sira",
     )
 
     private val leadingBookPattern = Regex("^([1-3]?\\s?[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ .]*?)\\s+(\\d.*)$")
@@ -76,6 +81,18 @@ object ScriptureReferenceParser {
         if (s.isEmpty()) return null
         if (s.startsWith("kama katika ")) s = s.removePrefix("kama katika ").trim()
         if (s.startsWith("kama ilivyonukuliwa")) return null // pure gloss, no citation of its own
+
+        // A couple of aliases embed a parenthetical INSIDE the book name itself
+        // (e.g. "Yoshua bin Sira (Sira) 15:16-21"). Resolve those before the
+        // generic trailing-parenthetical stripping below, which would otherwise
+        // truncate the string at that "(" and throw away the chapter:verse
+        // locator that follows it.
+        for ((from, to) in embeddedParenAliases) {
+            if (s.startsWith(from)) {
+                s = to + s.removePrefix(from)
+                break
+            }
+        }
 
         // Strip a trailing parenthetical/bracket gloss, e.g. "(au Mwaka A: ...)".
         val parenIdx = s.indexOfFirst { it == '(' || it == '[' }

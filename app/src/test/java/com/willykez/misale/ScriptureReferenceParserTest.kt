@@ -62,7 +62,8 @@ class ScriptureReferenceParserTest {
     fun `kama katika prefix is stripped`() {
         val ref = ScriptureReferenceParser.parse("kama katika Yohana 1:29")!!
         assertEquals("Yohana", ref.bookName)
-        assertEquals(1, ref.segments[0].startVerse)
+        assertEquals(1, ref.segments[0].startChapter)
+        assertEquals(29, ref.segments[0].startVerse)
     }
 
     @Test

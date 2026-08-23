@@ -203,6 +203,10 @@ class LiturgicalCalendarEngine(
 
     // ---------------------------------------------------------------- noeli
 
+    // Anchors aren't needed here (Christmas boundaries are self-computed from
+    // the date directly) -- kept as a parameter so all five season resolvers
+    // share one uniform signature, called identically from resolve().
+    @Suppress("UNUSED_PARAMETER")
     private fun resolveNoeli(date: LocalDate, anchors: Anchors, cycle: SundayCycle): DayLiturgy {
         noeli ?: return fallback(date, "noeli")
         val decYear = if (date.month.value == 12) date.year else date.year - 1

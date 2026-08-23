@@ -18,8 +18,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.ChevronRight
-import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -48,7 +48,6 @@ import com.willykez.misale.data.model.DayLiturgy
 import com.willykez.misale.data.model.ReadingGroup
 import com.willykez.misale.data.model.ReadingTab
 import com.willykez.misale.ui.components.MisaleDetailTopBar
-import com.willykez.misale.ui.theme.liturgicalColorFor
 
 @Composable
 fun ReadingScreen(
@@ -114,7 +113,10 @@ fun ReadingScreen(
 
 @Composable
 private fun DateBanner(liturgy: DayLiturgy) {
-    val color = liturgicalColorFor(liturgy.liturgicalColorKey)
+    // Kept solid on MaterialTheme.colorScheme.primary (matching the original
+    // mockup) rather than the day's liturgical color, since some liturgical
+    // colors (white/gold, rose) don't have reliable contrast against the
+    // white banner text used here.
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -276,7 +278,7 @@ private fun ReferenceOnlyNotice(reference: String, note: String) {
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.bible.com/search/bible?q=$query"))
         context.startActivity(intent)
     }) {
-        Icon(Icons.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+        Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
         Spacer(Modifier.width(8.dp))
         Text("Fungua kwenye Biblia")
     }
