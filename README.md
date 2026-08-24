@@ -11,14 +11,26 @@ Stitch UI prototypes and the bundled lectionary/Bible data.
 
 ## What it does
 
+The app has two tabs — there used to be a third, standalone "Masomo ya Leo"
+screen, but it's now merged directly into both of the tabs below as an
+expandable readings accordion (tap a row to expand it in place; a copy
+button on each row copies the reference + verse text to the clipboard):
+
 - **Mwanzo** — a daily dashboard: today's liturgical season/date, a "Neno la
-  Leo" verse card, and a shortcut into today's readings.
+  Leo" verse card, the Tafakari/Sikiliza placeholder cards, and — right below
+  that — today's full Mass readings as an expandable accordion.
 - **Kalenda** — a month calendar with a colored dot per day (the day's
-  liturgical color), tap any day to see its title and jump to its readings.
-- **Masomo ya Leo** — the full Mass readings for a given date, organized into
-  tabs (Somo la Kwanza, Wimbo wa Katikati, Somo la Pili, Shangilio, Injili —
-  plus extra tabs/service groups for days that have more than one formulary,
-  like Christmas, the Easter Vigil, Pentecost, and Palm Sunday's dual Gospel).
+  liturgical color). Tap any day and its readings accordion loads directly
+  underneath the grid, in the same scrollable screen — no navigation away
+  from the calendar required.
+
+Both accordions render the same reading tabs (Somo la Kwanza, Wimbo wa
+Katikati, Somo la Pili, Shangilio, Injili — plus extra tabs/service groups
+for days with more than one formulary, like Christmas, the Easter Vigil,
+Pentecost, and Palm Sunday's dual Gospel) via one shared composable,
+`ui/reading/ReadingsAccordion.kt`, each backed by its own
+`ReadingsAccordionViewModel` instance (Home's always shows "today"; Calendar's
+re-syncs to whichever date is selected).
 
 Every date in the app is computed live — there's no pre-baked yearly
 calendar. The engine implements Computus (the Easter-date algorithm) and the
@@ -66,10 +78,12 @@ cleanVerseText`):
 2. `BibleRepository` copies the bundled database into app-internal storage on
    first launch (SQLite can't be opened directly from inside an APK/assets),
    then queries and stitches together the verse text.
-3. `ReadingScreen` renders the result. If parsing fails, or the reference is
-   for a book this Bible doesn't contain, the UI shows the citation plus a
-   clear explanation and a button to open the reference in an external Bible
-   app/site — it never silently shows nothing.
+3. `ReadingsAccordionSection` (`ui/reading/ReadingsAccordion.kt`) renders the
+   result inline — tapping a reading's row expands it in place. If parsing
+   fails, or the reference is for a book this Bible doesn't contain, the row
+   shows the citation plus a clear explanation and a button to open the
+   reference in an external Bible app/site — it never silently shows
+   nothing.
 
 ### Known gap: deuterocanonical books
 
@@ -120,6 +134,25 @@ notes:
   placeholder cards (no content data exists for them yet) — tapping shows a
   "coming soon" dialog rather than pretending to work.
 
+## App size
+
+The release build type (`app/build.gradle.kts`) runs full-mode R8
+(`android.enableR8.fullMode=true` in `gradle.properties`) with 5 optimization
+passes, aggressive access modification/repackaging/interface-merging, and
+`Log.*` calls stripped as dead code — see `app/proguard-rules.pro` for the
+full rule set and rationale for each keep rule.
+
+**Important:** none of this shrinks `bible_swahili.sqlite` (~18MB) or
+`lectionary_swahili.json` (~230KB) under `app/src/main/assets/`. R8/ProGuard
+only processes compiled code and app resources — it has no effect on opaque
+data assets. Those two files, and the Bible database especially, will remain
+the dominant contributor to APK size regardless of how aggressive the code
+shrinking is. If you need a materially smaller APK, the lever to pull is the
+Bible database itself (e.g. stripping the unused English interlinear text
+out of `bible_swahili.sqlite` at build time, or shipping it compressed and
+decompressing once on first launch instead of bundling it raw), not
+ProGuard/R8 configuration.
+
 ## Fonts
 
 The original Stitch prototypes specify Google Fonts "Inter" (UI) and
@@ -142,11 +175,12 @@ app/src/main/java/com/willykez/misale/
 │   └── repo/              # LectionaryRepository (caches resolved days)
 └── ui/
     ├── theme/              # Color/Type/Theme (from the Stitch M3 tokens)
-    ├── navigation/         # NavHost + bottom nav destinations
+    ├── navigation/         # NavHost + bottom nav destinations (2 tabs)
     ├── components/         # Shared top bars, bottom bar, color chip
     ├── home/               # Mwanzo
     ├── calendar/           # Kalenda
-    └── reading/            # Masomo ya Leo
+    └── reading/            # ReadingsAccordion + its ViewModel -- shared by
+                            # both Mwanzo and Kalenda, not a screen of its own
 ```
 
 ## Building
@@ -158,12 +192,12 @@ configuration.
 
 ### Command line
 The repo includes `gradlew` / `gradlew.bat` and
-`gradle/wrapper/gradle-wrapper.properties` (pinned to Gradle 8.9), but **not**
+`gradle/wrapper/gradle-wrapper.properties` (pinned to Gradle 8.7), but **not**
 the wrapper jar binary (it's a binary file that shouldn't be hand-written).
 Generate it once with a local Gradle install, then use `./gradlew` normally:
 
 ```bash
-gradle wrapper --gradle-version 8.9   # one-time, requires a local Gradle install
+gradle wrapper --gradle-version 8.7   # one-time, requires a local Gradle install
 ./gradlew assembleDebug
 ./gradlew testDebugUnitTest
 ```

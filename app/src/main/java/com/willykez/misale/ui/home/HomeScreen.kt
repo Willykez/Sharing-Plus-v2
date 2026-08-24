@@ -17,13 +17,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -38,18 +36,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.willykez.misale.data.engine.SwahiliDateFormat
 import com.willykez.misale.data.model.DayLiturgy
 import com.willykez.misale.ui.components.MisaleBrandTopBar
+import com.willykez.misale.ui.reading.ReadingsAccordionSection
 import com.willykez.misale.ui.theme.liturgicalColorFor
-import com.willykez.misale.ui.theme.liturgicalColorLabel
 
 @Composable
 fun HomeScreen(
-    onOpenReadings: () -> Unit,
     viewModel: HomeViewModel = viewModel(),
 ) {
     val state by viewModel.uiState.collectAsState()
@@ -63,7 +62,6 @@ fun HomeScreen(
             }
             is HomeUiState.Ready -> HomeContent(
                 liturgy = s.liturgy,
-                onOpenReadings = onOpenReadings,
                 onTapComingSoon = { showComingSoon = it },
             )
         }
@@ -84,7 +82,6 @@ fun HomeScreen(
 @Composable
 private fun HomeContent(
     liturgy: DayLiturgy,
-    onOpenReadings: () -> Unit,
     onTapComingSoon: (String) -> Unit,
 ) {
     val color = liturgicalColorFor(liturgy.liturgicalColorKey)
@@ -119,7 +116,7 @@ private fun HomeContent(
                     SwahiliDateFormat.fullDate(liturgy.date),
                     style = MaterialTheme.typography.headlineLarge,
                     color = MaterialTheme.colorScheme.onBackground,
-                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    textAlign = TextAlign.Center,
                 )
                 if (liturgy.saint != null || liturgy.title != SwahiliDateFormat.fullDate(liturgy.date)) {
                     Spacer(Modifier.height(4.dp))
@@ -127,42 +124,8 @@ private fun HomeContent(
                         liturgy.saint?.jina ?: liturgy.title,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                        textAlign = TextAlign.Center,
                     )
-                }
-            }
-        }
-
-        item {
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
-                shape = MaterialTheme.shapes.large,
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest),
-                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Soma Masomo ya Leo", style = MaterialTheme.typography.titleMedium)
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            "Masomo ya Misa ya leo",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Button(
-                        onClick = onOpenReadings,
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                        shape = RoundedCornerShape(50),
-                    ) {
-                        Text("Soma")
-                        Icon(Icons.Filled.ChevronRight, contentDescription = null, modifier = Modifier.size(18.dp))
-                    }
                 }
             }
         }
@@ -172,7 +135,7 @@ private fun HomeContent(
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 4.dp),
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
                     shape = MaterialTheme.shapes.large,
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest),
                 ) {
@@ -226,15 +189,15 @@ private fun HomeContent(
         }
 
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("Rangi ya Leo ya Kiliturujia: ", style = MaterialTheme.typography.bodyMedium)
-                Box(Modifier.size(12.dp).background(color, CircleShape))
-                Spacer(Modifier.width(6.dp))
-                Text(liturgicalColorLabel(liturgy.liturgicalColorKey), style = MaterialTheme.typography.bodyMedium)
-            }
+            Text(
+                "Masomo ya Leo",
+                style = MaterialTheme.typography.titleLarge,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+            )
+        }
+
+        item {
+            ReadingsAccordionSection(liturgy = liturgy, showHeader = false)
         }
     }
 }
@@ -243,7 +206,7 @@ private fun HomeContent(
 private fun InfoActionCard(
     title: String,
     body: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {

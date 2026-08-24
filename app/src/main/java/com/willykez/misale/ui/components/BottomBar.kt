@@ -21,8 +21,7 @@ fun MisaleBottomBar(
         tonalElevation = 3.dp,
     ) {
         bottomNavItems.forEach { item ->
-            val selected = currentRoute == item.destination.route ||
-                (item.destination is Destination.Reading && currentRoute?.startsWith("reading") == true)
+            val selected = currentRoute == item.destination.route
             NavigationBarItem(
                 selected = selected,
                 onClick = { onNavigate(item.destination) },
