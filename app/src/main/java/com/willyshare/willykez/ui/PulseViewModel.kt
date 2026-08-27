@@ -585,6 +585,21 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         refreshBrowseSelectionSummary()
     }
 
+    /** Select or deselect everything in the folder currently being browsed - backs the folder
+     *  browser's "Select all" action. */
+    fun setBrowseSelectionForCurrentFolder(selected: Boolean) {
+        val entries = browseEntries.value
+        if (selected) {
+            browseSelectedFiles.value = browseSelectedFiles.value + entries.filter { !it.isDirectory }.map { it.path }
+            browseSelectedFolders.value = browseSelectedFolders.value + entries.filter { it.isDirectory }.map { it.path }
+        } else {
+            val currentPaths = entries.map { it.path }.toSet()
+            browseSelectedFiles.value = browseSelectedFiles.value - currentPaths
+            browseSelectedFolders.value = browseSelectedFolders.value - currentPaths
+        }
+        refreshBrowseSelectionSummary()
+    }
+
     fun clearBrowseSelection() {
         browseSelectedFiles.value = emptySet()
         browseSelectedFolders.value = emptySet()
