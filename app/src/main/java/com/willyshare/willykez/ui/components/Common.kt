@@ -32,7 +32,7 @@ import com.willyshare.willykez.ui.theme.SparkShapes
 fun SparkCard(
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
-    content: @Composable ColumnScopeContent,
+    content: ColumnScopeContent,
 ) {
     val shape = SparkShapes.large
     val base = modifier.fillMaxWidth()
