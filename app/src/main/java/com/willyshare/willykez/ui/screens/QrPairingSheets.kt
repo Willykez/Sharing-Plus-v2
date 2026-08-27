@@ -39,6 +39,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -168,6 +169,7 @@ fun ScanQrDialog(viewModel: PulseViewModel, onDismiss: () -> Unit, onScanned: ()
                         modifier = Modifier
                             .fillMaxWidth()
                             .aspectRatio(1f)
+                            .clip(SparkShapes.large)
                             .background(MaterialTheme.colorScheme.surfaceContainerHighest, SparkShapes.large),
                     ) {
                         QrScannerView(
@@ -202,9 +204,15 @@ private fun QrScannerView(onDecoded: (String) -> Unit) {
     var hasDecoded by remember { mutableStateOf(false) }
 
     AndroidView(
-        modifier = Modifier.fillMaxWidth().aspectRatio(1f),
+        modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(SparkShapes.large),
         factory = { ctx ->
-            val previewView = PreviewView(ctx)
+            // SurfaceView (PreviewView's default backing) punches through the normal View
+            // hierarchy and ignores Compose's clip/rounded-corner modifiers entirely - that's
+            // why the feed was bleeding past the dialog's rounded corners. TextureView-based
+            // COMPATIBLE mode draws like a regular View and respects the clip on the Box below.
+            val previewView = PreviewView(ctx).apply {
+                implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            }
             val executor = Executors.newSingleThreadExecutor()
             val reader = QRCodeReader()
 
