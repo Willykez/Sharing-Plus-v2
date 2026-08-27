@@ -1,4 +1,0 @@
-<resources>
-    <!-- Mirrors md_dark_background from ui/theme/Color.kt -->
-    <color name="window_background">#11140F</color>
-</resources>

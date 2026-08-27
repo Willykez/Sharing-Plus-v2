@@ -1,14 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- This is the platform window theme applied before Compose takes over
-         (splash/background flash prevention, status/nav bar chrome). All
-         actual UI theming (colors, typography, shapes) lives in
-         ui/theme/Theme.kt as a Compose MaterialTheme; this file only needs
-         to exist and be named correctly so AndroidManifest's
-         android:theme="@style/Theme.MisaleYaWaumini" resolves. -->
-    <style name="Theme.MisaleYaWaumini" parent="android:Theme.Material.Light.NoActionBar">
-        <item name="android:windowBackground">@color/window_background</item>
-        <item name="android:statusBarColor">@color/window_background</item>
-        <item name="android:navigationBarColor">@color/window_background</item>
-        <item name="android:windowLightStatusBar">true</item>
-    </style>
+
+    <style name="Theme.MyApplication" parent="android:Theme.DeviceDefault.NoActionBar" />
 </resources>

@@ -1,234 +1,148 @@
-# Misale ya Waumini
+<div align="center">
 
-A native Android app (Kotlin + Jetpack Compose + Material 3) that shows the
-Catholic daily Mass readings ("Masomo ya Misa") in Swahili, built from the
-Stitch UI prototypes and the bundled lectionary/Bible data.
+# ⚡ Sharing Plus
 
-- **App name:** Misale ya Waumini
-- **Package:** `com.willykez.misale`
-- **Min SDK:** 26 (Android 8.0) · **Target/Compile SDK:** 35
-- **UI:** 100% Jetpack Compose, Material 3, single-Activity + Navigation Compose
+**Blazing-fast peer-to-peer file sharing over Wi-Fi Direct.**
+No internet. No cloud. No account. Scan a code, confirm it matches, and send.
 
-## What it does
+[![Platform](https://img.shields.io/badge/Platform-Android-3DDC84?style=for-the-badge&logo=android&logoColor=white)](#)
+[![Min SDK](https://img.shields.io/badge/Min%20SDK-24%20(7.0)-4CAF50?style=for-the-badge)](#)
+[![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white)](#)
+[![Transfer](https://img.shields.io/badge/Transfer-Wi--Fi%20Direct-42A5F5?style=for-the-badge)](#)
+[![No Ads](https://img.shields.io/badge/Ads-None-9C27B0?style=for-the-badge)](#)
 
-The app has two tabs — there used to be a third, standalone "Masomo ya Leo"
-screen, but it's now merged directly into both of the tabs below as an
-expandable readings accordion (tap a row to expand it in place; a copy
-button on each row copies the reference + verse text to the clipboard):
+</div>
 
-- **Mwanzo** — a daily dashboard: today's liturgical season/date, a "Neno la
-  Leo" verse card, the Tafakari/Sikiliza placeholder cards, and — right below
-  that — today's full Mass readings as an expandable accordion.
-- **Kalenda** — a month calendar with a colored dot per day (the day's
-  liturgical color). Tap any day and its readings accordion loads directly
-  underneath the grid, in the same scrollable screen — no navigation away
-  from the calendar required.
+---
 
-Both accordions render the same reading tabs (Somo la Kwanza, Wimbo wa
-Katikati, Somo la Pili, Shangilio, Injili — plus extra tabs/service groups
-for days with more than one formulary, like Christmas, the Easter Vigil,
-Pentecost, and Palm Sunday's dual Gospel) via one shared composable,
-`ui/reading/ReadingsAccordion.kt`, each backed by its own
-`ReadingsAccordionViewModel` instance (Home's always shows "today"; Calendar's
-re-syncs to whichever date is selected).
+## 📱 Overview
 
-Every date in the app is computed live — there's no pre-baked yearly
-calendar. The engine implements Computus (the Easter-date algorithm) and the
-full season/period/precedence logic described in `APP_LOGIC.md` (bundled
-with the original data drop) to resolve *any* date, past or future.
+**Sharing Plus** connects two Android devices directly over **Wi-Fi Direct** — no router, no internet, no account — and moves files at full Wi-Fi speed over a raw socket, with an optional forced-5GHz fast path. Pairing is confirmed with a short match code shown on both devices before a single byte moves. Every transfer is logged locally; nothing ever touches a server.
 
-## How readings are resolved
+Built with **Jetpack Compose** and a fully dynamic **Material You** color system — 8 curated palettes, custom hex, or your wallpaper's own colors — so the screenshots below are just one of many looks the app can wear.
 
-`data/engine/LiturgicalCalendarEngine.kt` is the heart of the app:
+| | |
+|---|---|
+| **Package** | `com.willyshare.willykez` |
+| **Min SDK** | 24 (Android 7.0) |
+| **Language** | 100% Kotlin, Jetpack Compose |
+| **Storage** | Room (local history only), SAF (custom receive folder) |
+| **Network** | Wi-Fi Direct (`WifiP2pManager`), raw NIO sockets |
 
-1. **Computus** (`Anchors.kt`) computes Easter Sunday and every date that
-   moves with it (Ash Wednesday, Palm Sunday, Pentecost, Christ the King, …)
-   for a given civil year.
-2. The engine figures out which **season** a date falls in (Majilio, Noeli,
-   Kwaresima, Pasaka, Muda wa Kawaida).
-3. It resolves the specific **period/entry** within that season (which week,
-   which weekday, which named feast) by walking the bundled
-   `lectionary_swahili.json` asset.
-4. It resolves the **Sunday cycle (A/B/C)** and **weekday cycle (I/II)**.
-5. It applies the dataset's own **precedence rules** (fixed solemnities beat
-   plain Ordinary Time Sundays; Ordinary Time weekdays defer to the saint of
-   the day when there is one, etc.).
-6. Finally it builds the list of **reading tabs** from whatever fields exist
-   on the resolved JSON "leaf" object, so cycle-specific keys
-   (`INJILI_mwaka_B`), optional alternates (`SOMO_LA_PILI_hiari_mwaka_B`),
-   and the Palm Sunday dual-Gospel keys (`INJILI_MSAFARA` /
-   `INJILI_MISA_YA_MATESO`) all surface automatically without being
-   individually hard-coded.
+---
 
-This is exercised by `LiturgicalCalendarEngineTest` (JVM unit tests, no
-emulator needed) and `ComputusTest`.
+## ✨ Features
 
-## How scripture text is resolved
+**🔗 Connectivity**
+- Live Wi-Fi Direct peer discovery, with automatic re-scanning so it never silently goes stale
+- QR pairing built around a *pull* model — the device with files ready shows a code; the receiving device scans it and pulls the cart
+- Forced 5GHz "High-speed Mode" where the chipset supports it, with a clean auto-band fallback
+- A 4-digit match code shown on both devices before any transfer begins — closes the "auto-trust whoever you land on" gap that QR/discovery flows otherwise have
+- Self-correcting connection roles: whichever device actually ends up as Wi-Fi Direct's Group Owner vs. Client, the right side pushes and the right side pulls, automatically
 
-The lectionary data only stores **references** ("Isaya 2:1-5"), not verse
-text. `data/bible/` resolves those references against the bundled
-`bible_swahili.sqlite` (a 66-book Swahili Bible with a per-verse English
-interlinear, which is stripped out at read time — see `BibleRepository.
-cleanVerseText`):
+**📤 Sending**
+- Grouped file browser with thumbnails, category tabs, multi-select, and live search
+- Cart is decoupled from connection — pick files first or connect first, in either order
+- Files shared in from other apps land straight in the cart
+- Parallel multi-stream sending with live per-file progress and a real-time speed graph
 
-1. `ScriptureReferenceParser` parses a reference string into a book name and
-   one or more verse ranges (handling comma lists, semicolon-separated
-   multi-chapter references, and cross-chapter ranges like
-   `"Yohana 18:1-19:42"`).
-2. `BibleRepository` copies the bundled database into app-internal storage on
-   first launch (SQLite can't be opened directly from inside an APK/assets),
-   then queries and stitches together the verse text.
-3. `ReadingsAccordionSection` (`ui/reading/ReadingsAccordion.kt`) renders the
-   result inline — tapping a reading's row expands it in place. If parsing
-   fails, or the reference is for a book this Bible doesn't contain, the row
-   shows the citation plus a clear explanation and a button to open the
-   reference in an external Bible app/site — it never silently shows
-   nothing.
+**📥 Receiving**
+- Always-on background listener — no need to sit on the Receive screen
+- Custom save folder via Storage Access Framework, or the app's own default directory
+- Foreground service keeps receiving alive while backgrounded
 
-### Known gap: deuterocanonical books
+**🎨 Design**
+- Full Material You dynamic theming: 8 curated palettes, custom hex, or system wallpaper colors, each with light/dark/black variants and adjustable shading intensity
+- A dot-grid mesh + radar-scan background and hairline-accented cards, generated fresh from whichever color you pick — not hardcoded to one look
+- Bottom sheets for quick actions (QR display, QR scanning, theme picker) instead of full-page navigation where it doesn't need to be
 
-`bible_swahili.sqlite` is a **66-book Protestant-canon** Bible. The Catholic
-lectionary regularly cites **Baruku, Hekima (Wisdom), Sira (Sirach), Tobiti
-(Tobit), and 1–2 Wamakabayo (Maccabees)** — none of which exist in this
-database. `ScriptureReferenceParser` still recognizes these as real
-references (so the UI can show a proper explanation instead of a generic
-"couldn't parse" message), but no verse text can be shown for them today.
-Swapping in a Catholic-canon Swahili Bible database with the same `chapters`
-/ `texts` schema (see below) would close this gap without any other code
-changes.
+**🔒 Trust & privacy**
+- Every socket connection opens with an explicit intent byte — the wire protocol never guesses who's pushing and who's pulling
+- Nothing is written to disk, and nothing is sent, until both devices' users confirm the same match code
+- Transfer history is explicitly excluded from Android cloud backup — a "no cloud" app that actually stays off the cloud
+- No analytics, no ads, no network calls beyond the direct peer-to-peer link
 
-### Bible DB schema this app expects
+---
 
-```
-chapters(_id, title, num, ...)         -- one row per BOOK; title = Swahili book name
-texts(chapter_id, chapter_num, position, text, head, ...)
-                                        -- one row per VERSE
-                                        -- chapter_id  -> chapters._id (the book)
-                                        -- chapter_num -> chapter number within the book
-                                        -- position    -> verse number (0 / head=1 rows are section headings, skipped)
-```
+## 📸 Screenshots
 
-## Known limitations (please read before relying on this for liturgy)
+<table>
+<tr>
+<td width="33%"><img src="docs/screenshots/home-honey.png" alt="Home screen, Honey theme"/></td>
+<td width="33%"><img src="docs/screenshots/home-mint.png" alt="Home screen, Mint theme"/></td>
+<td width="33%"><img src="docs/screenshots/select-to-send.png" alt="Select files to send"/></td>
+</tr>
+<tr>
+<td align="center"><sub><b>Home</b> — dynamic theming in action</sub></td>
+<td align="center"><sub><b>Home</b> — same layout, different palette</sub></td>
+<td align="center"><sub><b>Select to Send</b> — grid, search, categories</sub></td>
+</tr>
+<tr>
+<td width="33%"><img src="docs/screenshots/send-scanning.png" alt="Scanning for nearby devices"/></td>
+<td width="33%"><img src="docs/screenshots/transfer-history.png" alt="Transfer history"/></td>
+<td width="33%"><img src="docs/screenshots/settings.png" alt="Settings"/></td>
+</tr>
+<tr>
+<td align="center"><sub><b>Send</b> — live discovery</sub></td>
+<td align="center"><sub><b>History</b> — local-only transfer log</sub></td>
+<td align="center"><sub><b>Settings</b> — connectivity & appearance</sub></td>
+</tr>
+</table>
 
-This mirrors §9 of the original `APP_LOGIC.md`, plus a few implementation
-notes:
+<p align="center"><img src="docs/screenshots/appearance-sheet.png" alt="Appearance picker bottom sheet" width="33%"/></p>
+<p align="center"><sub><b>Appearance</b> — palette style, tonal previews, shading intensity, all live</sub></p>
 
-- **No Common of Saints.** When a weekday memorial/feast is shown, the app
-  displays the saint's name and liturgical color, but falls back to that
-  week's ordinary weekday readings underneath (a proper Catholic Ordo would
-  offer the Common of Saints/Martyrs/Pastors readings instead). This is
-  flagged in the UI via `DayLiturgy.notes`.
-- **Deuterocanonical scripture text is unavailable** (see above) — citations
-  still display correctly, just not the verse text.
-- **Sub-verse letter precision (4b, 12cd, …) isn't modeled.** The bundled
-  Bible only stores whole verses, so a reference like "Zaburi 130:5+7" shows
-  the full verses 5 and 7, not just the specific half-verses.
-- **The "Second Sunday after Christmas"** (a rare configuration some
-  dioceses use when Epiphany isn't transferred to Sunday) isn't resolved —
-  see `LiturgicalCalendarEngine`'s class doc.
-- **Ascension/Corpus Christi transfer and a fixed Jan 6 Epiphany** are
-  supported (`DioceseSettings`) but default to the common US practice
-  (Sunday transfer, Sunday-in-Jan-2–8 Epiphany). Wire a settings screen to
-  `DioceseSettings` if you need to expose this to users.
-- **"Tafakari" (reflection) and "Sikiliza" (audio)** on the home screen are
-  placeholder cards (no content data exists for them yet) — tapping shows a
-  "coming soon" dialog rather than pretending to work.
+---
 
-## App size
+## 🧠 How a transfer actually happens
 
-The release build type (`app/build.gradle.kts`) runs full-mode R8
-(`android.enableR8.fullMode=true` in `gradle.properties`) with 5 optimization
-passes, aggressive access modification/repackaging/interface-merging, and
-`Log.*` calls stripped as dead code — see `app/proguard-rules.pro` for the
-full rule set and rationale for each keep rule.
-
-**Important:** none of this shrinks `bible_swahili.sqlite` (~18MB) or
-`lectionary_swahili.json` (~230KB) under `app/src/main/assets/`. R8/ProGuard
-only processes compiled code and app resources — it has no effect on opaque
-data assets. Those two files, and the Bible database especially, will remain
-the dominant contributor to APK size regardless of how aggressive the code
-shrinking is. If you need a materially smaller APK, the lever to pull is the
-Bible database itself (e.g. stripping the unused English interlinear text
-out of `bible_swahili.sqlite` at build time, or shipping it compressed and
-decompressing once on first launch instead of bundling it raw), not
-ProGuard/R8 configuration.
-
-## Fonts
-
-The original Stitch prototypes specify Google Fonts "Inter" (UI) and
-"Merriweather" (headlines/scripture). To keep this repo buildable fully
-offline (no network fetch of font files needed), `ui/theme/Type.kt` maps
-those roles onto the closest bundled system fonts (`FontFamily.SansSerif`
-and `FontFamily.Serif`). For pixel-exact typography, drop the real `.ttf`
-files under `app/src/main/res/font/` and swap the two `FontFamily` values in
-`Type.kt`.
-
-## Project structure
+A small mode-byte protocol sits on top of raw TCP, plus a separate one-shot handshake connection for the match-code confirm:
 
 ```
-app/src/main/java/com/willykez/misale/
-├── MainActivity.kt
-├── data/
-│   ├── model/            # DayLiturgy, ReadingGroup/Tab, SaintDay, etc.
-│   ├── engine/            # Computus, season/period resolution, JSON helpers
-│   ├── bible/              # Reference parsing + SQLite verse lookup
-│   └── repo/              # LectionaryRepository (caches resolved days)
-└── ui/
-    ├── theme/              # Color/Type/Theme (from the Stitch M3 tokens)
-    ├── navigation/         # NavHost + bottom nav destinations (2 tabs)
-    ├── components/         # Shared top bars, bottom bar, color chip
-    ├── home/               # Mwanzo
-    ├── calendar/           # Kalenda
-    └── reading/            # ReadingsAccordion + its ViewModel -- shared by
-                            # both Mwanzo and Kalenda, not a screen of its own
+1. HANDSHAKE  (its own short-lived connection, always first)
+   dialer → [MODE_HANDSHAKE][device name][4-digit code][push/pull]
+   acceptor's user sees the code, taps Confirm/Decline
+   acceptor → [1 = confirmed | 0 = declined]
+   dialer's own user must ALSO confirm locally before this counts as a yes
+
+2. TRANSFER  (only opened if step 1 returned true)
+   MODE_PUSH: dialer writes  [fileCount][name, size, bytes]...  → acceptor reads & saves
+   MODE_PULL: dialer requests → acceptor (who has the cart) switches roles for this
+              connection and writes its files down the same socket instead
 ```
 
-## Building
+The always-on receive listener never has to guess who's connecting or why — the first byte always tells it. And because the handshake is its own connection, a parallel multi-stream send never triggers duplicate confirm prompts.
 
-### Android Studio (recommended)
-Open the project root in Android Studio (Koala/2024.1+). It will generate
-the Gradle wrapper jar automatically on first sync. Run the `app`
-configuration.
+---
 
-### Command line
-The repo includes `gradlew` / `gradlew.bat` and
-`gradle/wrapper/gradle-wrapper.properties` (pinned to Gradle 8.7), but **not**
-the wrapper jar binary (it's a binary file that shouldn't be hand-written).
-Generate it once with a local Gradle install, then use `./gradlew` normally:
+## 🏗️ Project structure
+
+```
+app/src/main/java/com/willyshare/willykez/
+├── MainActivity.kt          — Compose navigation host, global PIN confirm sheet, back-stack
+├── net/                     — Wi-Fi Direct, raw socket transfer protocol, QR payload codec
+│   ├── WifiDirectManager.kt
+│   ├── FileTransfer.kt      — FileSenderClient / FileReceiveServer, the mode-byte protocol
+│   └── QrPairing.kt
+├── ui/
+│   ├── PulseViewModel.kt    — single source of truth: cart, connection state, transfer state
+│   ├── theme/                — dynamic Material You color derivation, curated palettes
+│   └── screens/               — one file per screen/sheet
+├── data/                    — Room database (local transfer history only)
+├── service/                 — foreground service keeping receive-listening alive
+└── util/                    — notifications, share-intent handling, battery/Wi-Fi helpers
+```
+
+---
+
+## 🛠️ Building
+
+Standard Android Studio / Gradle project. Wi-Fi Direct doesn't work in the emulator — two physical devices are needed to test any actual transfer.
 
 ```bash
-gradle wrapper --gradle-version 8.7   # one-time, requires a local Gradle install
 ./gradlew assembleDebug
-./gradlew testDebugUnitTest
 ```
 
-The bundled CI workflow (`.github/workflows/android-ci.yml`) does this
-automatically on every push, so you always get a built debug APK as a
-workflow artifact even without doing this step locally.
+---
 
-## Testing
-
-- `ComputusTest` — validates Easter/Ash Wednesday/Pentecost/etc. against
-  known published dates.
-- `LiturgicalCalendarEngineTest` — loads the real bundled JSON and checks
-  season/color/tab resolution for Christmas, Ash Wednesday, Palm Sunday,
-  Easter, Pentecost, Christ the King, and a plain Ordinary Time weekday.
-- `ScriptureReferenceParserTest` — covers the reference grammar variations
-  found in the actual dataset (comma lists, semicolon multi-chapter,
-  cross-chapter dashes, aliases, deuterocanonical detection, non-reference
-  markers like O Antiphons).
-
-Run them all with `./gradlew test`.
-
-## Content licensing — please verify before shipping
-
-This repo bundles two third-party data files as Android assets:
-`lectionary_swahili.json` (reading references + calendar data) and
-`bible_swahili.sqlite` (Swahili scripture text with an embedded KJV
-interlinear). Their original source/license wasn't provided alongside them.
-Before publishing this app, please confirm you have the right to
-redistribute both — the Bible text in particular, since some Swahili
-translations are still in copyright even though this specific file appears
-to pair with the public-domain KJV as an interlinear (a pattern common to
-older, freely-distributed "Union Version"-style Bible datasets, but not a
-guarantee of the license terms for *this* file).
+<p align="center"><sub>Built independently. No ads, no tracking, no cloud.</sub></p>
