@@ -116,7 +116,7 @@ fun SendScreen(
         )
 
         if (showScanSheet) {
-            ScanQrBottomSheet(
+            ScanQrDialog(
                 viewModel = viewModel,
                 onDismiss = { showScanSheet = false },
                 onScanned = {

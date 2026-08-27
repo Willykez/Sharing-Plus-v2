@@ -14,6 +14,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -119,49 +121,72 @@ fun MyQrBottomSheet(viewModel: PulseViewModel, onDismiss: () -> Unit) {
     }
 }
 
+/** Presented as a centered dialog rather than a bottom sheet - unlike [MyQrBottomSheet] (a
+ *  passive code to glance at, which suits a sheet), this screen is an active camera viewfinder
+ *  the person is actively pointing and watching, so a focused floating dialog with a clear
+ *  close affordance reads better than something anchored to the bottom edge. */
 @OptIn(ExperimentalPermissionsApi::class)
 @Composable
-fun ScanQrBottomSheet(viewModel: PulseViewModel, onDismiss: () -> Unit, onScanned: () -> Unit) {
+fun ScanQrDialog(viewModel: PulseViewModel, onDismiss: () -> Unit, onScanned: () -> Unit) {
     val cameraPerm = rememberPermissionState(cameraPermission.first())
     var error by remember { mutableStateOf<String?>(null) }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(modifier = Modifier.fillMaxWidth().padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Text("Scan their code", style = MaterialTheme.typography.headlineSmall)
-            androidx.compose.foundation.layout.Spacer(Modifier.height(12.dp))
-
-            if (!cameraPerm.status.isGranted) {
-                Text(
-                    "Camera access is needed to scan",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(vertical = 24.dp),
-                )
-                androidx.compose.material3.Button(onClick = { cameraPerm.launchPermissionRequest() }) {
-                    Text("Allow camera")
-                }
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(1f)
-                        .background(MaterialTheme.colorScheme.surfaceContainerHigh, SparkShapes.large),
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        androidx.compose.material3.Surface(
+            modifier = Modifier.fillMaxWidth(0.94f).padding(vertical = 40.dp),
+            shape = SparkShapes.extraLarge,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            tonalElevation = 6.dp,
+        ) {
+            Column(modifier = Modifier.fillMaxWidth().padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    QrScannerView(
-                        onDecoded = { raw ->
-                            if (viewModel.applyScannedPayload(raw)) {
-                                onScanned()
-                            } else {
-                                error = "That code isn't a Sharing Plus code"
-                            }
-                        },
+                    Text("Scan their code", style = MaterialTheme.typography.headlineSmall)
+                    androidx.compose.material3.IconButton(onClick = onDismiss) {
+                        Icon(Icons.Filled.Close, contentDescription = "Close")
+                    }
+                }
+                androidx.compose.foundation.layout.Spacer(Modifier.height(12.dp))
+
+                if (!cameraPerm.status.isGranted) {
+                    Text(
+                        "Camera access is needed to scan",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 24.dp),
                     )
+                    androidx.compose.material3.Button(onClick = { cameraPerm.launchPermissionRequest() }) {
+                        Text("Allow camera")
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(1f)
+                            .background(MaterialTheme.colorScheme.surfaceContainerHighest, SparkShapes.large),
+                    ) {
+                        QrScannerView(
+                            onDecoded = { raw ->
+                                if (viewModel.applyScannedPayload(raw)) {
+                                    onScanned()
+                                } else {
+                                    error = "That code isn't a Sharing Plus code"
+                                }
+                            },
+                        )
+                    }
+                    error?.let {
+                        androidx.compose.foundation.layout.Spacer(Modifier.height(8.dp))
+                        Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
                 }
-                error?.let {
-                    androidx.compose.foundation.layout.Spacer(Modifier.height(8.dp))
-                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                }
+                androidx.compose.foundation.layout.Spacer(Modifier.height(4.dp))
             }
-            androidx.compose.foundation.layout.Spacer(Modifier.height(16.dp))
         }
     }
 }

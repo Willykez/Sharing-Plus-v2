@@ -53,8 +53,20 @@ fun BrowseScreen(viewModel: PulseViewModel, onBack: () -> Unit, onDone: () -> Un
     val summary by viewModel.browseSelectionSummary.collectAsState()
 
     Column(modifier = Modifier.fillMaxSize()) {
+        // Internal storage's real path ends in ".../0" (the Android user-profile id) - falling
+        // back to the raw last path segment for a breadcrumb label would show a bare "0"
+        // instead of "Internal storage", so the top-level segment always prefers the matching
+        // StorageRoot's human label.
+        fun labelFor(index: Int): String {
+            val seg = pathStack[index]
+            if (index == 0) {
+                viewModel.storageRoots.firstOrNull { it.path == seg }?.let { return it.label }
+            }
+            return seg.substringAfterLast('/').ifBlank { "Storage" }
+        }
+
         TopAppBar(
-            title = { Text(if (pathStack.isEmpty()) "Browse" else pathStack.last().substringAfterLast('/')) },
+            title = { Text(if (pathStack.isEmpty()) "Browse" else labelFor(pathStack.lastIndex)) },
             navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") } },
         )
 
@@ -63,9 +75,9 @@ fun BrowseScreen(viewModel: PulseViewModel, onBack: () -> Unit, onDone: () -> Un
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                pathStack.forEachIndexed { index, seg ->
+                pathStack.forEachIndexed { index, _ ->
                     TextButton(onClick = { viewModel.browseJumpTo(index) }) {
-                        Text(seg.substringAfterLast('/').ifBlank { "Storage" }, style = MaterialTheme.typography.labelMedium)
+                        Text(labelFor(index), style = MaterialTheme.typography.labelMedium)
                     }
                     if (index != pathStack.lastIndex) Text("/", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }

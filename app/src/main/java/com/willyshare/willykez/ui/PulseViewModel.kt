@@ -292,7 +292,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
                     //
                     // Scoped away from the QR pull flow: that flow also forms a real P2P
                     // group (Fast Connect), which fires this exact same collector once the
-                    // join completes - but ScanQrBottomSheet already calls startPullSession()
+                    // join completes - but ScanQrDialog already calls startPullSession()
                     // itself the moment the scan succeeds. pendingQrJoin covers that whole
                     // window so this doesn't race it into a second, duplicate pull attempt.
                     // transferJob == null is a second guard: WIFI_P2P_CONNECTION_CHANGED_ACTION
@@ -485,6 +485,12 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleFileSelection(fileId: String, currentSelected: Boolean) {
         viewModelScope.launch { dao.updateFileSelection(fileId, !currentSelected) }
+    }
+
+    /** Backs the picker's "Select all" / "Select none" action for whichever category tab is
+     *  currently open. */
+    fun setCategorySelection(category: String, selected: Boolean) {
+        viewModelScope.launch { dao.setCategorySelection(category, selected) }
     }
 
     // ---------- Update checking (manual only - see Settings "Check for Updates") ----------
@@ -816,7 +822,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
      *  branch unconditionally overwrites targetSource to WIFI_DIRECT the moment ANY group
      *  forms - including one this device joined via a scanned QR - so targetSource itself
      *  can't be used there to tell a QR join apart from a peer-list connect. Without this,
-     *  the auto-pull fix below would race ScanQrBottomSheet's own startPullSession() call
+     *  the auto-pull fix below would race ScanQrDialog's own startPullSession() call
      *  and fire a second, duplicate pull attempt at the same target. */
     private var pendingQrJoin = false
 

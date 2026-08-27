@@ -37,6 +37,11 @@ interface PulseDao {
     @Query("UPDATE available_files SET isSelected = :selected WHERE id = :fileId")
     suspend fun updateFileSelection(fileId: String, selected: Boolean)
 
+    /** Bulk select/deselect everything in one category tab - backs the picker's "Select all"
+     *  action with a single UPDATE instead of one round-trip per file. */
+    @Query("UPDATE available_files SET isSelected = :selected WHERE category = :category")
+    suspend fun setCategorySelection(category: String, selected: Boolean)
+
     @Query("UPDATE available_files SET isSelected = 0")
     suspend fun clearAllSelections()
 }
