@@ -98,10 +98,13 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     val nearbyBleDevices: StateFlow<List<BleNearbyDevice>> = bleNearby.nearbyDevices
     private val fileSender = FileSenderClient(application)
     private val defaultReceiveDir: File
-        get() = File(
-            appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
-            "PulseReceived"
-        ).apply { mkdirs() }
+        // getExternalFilesDir() is always sandboxed under Android/data/<package>/... regardless
+        // of the subfolder name passed to it - that's an app-scoped directory Android itself
+        // enforces, not something a path string can override. To land in the public Download
+        // folder like a normal downloaded file, this has to go through
+        // getExternalStorageDirectory() instead, which MANAGE_EXTERNAL_STORAGE (already
+        // declared for the folder browser) grants direct access to.
+        get() = File(Environment.getExternalStorageDirectory(), "Download/Sharing-Plus").apply { mkdirs() }
 
     /** Where a custom "save received files to" folder currently points, or null for the app default. */
     val receiveTreeUri: StateFlow<String?> = storagePrefs.receiveTreeUri
@@ -137,7 +140,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         return if (treeUri != null && SafFileWriter.isAccessible(appContext, treeUri)) {
             SafFileWriter.displayName(appContext, treeUri)
         } else {
-            "Downloads/PulseReceived (default)"
+            "Download/Sharing-Plus (default)"
         }
     }
 
