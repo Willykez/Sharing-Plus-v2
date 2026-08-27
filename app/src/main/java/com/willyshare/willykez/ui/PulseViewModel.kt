@@ -646,7 +646,17 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---------- Wi-Fi Direct: Send flow, primary "nearby devices" option ----------
 
-    fun startPeerDiscovery() = wifiDirect.startDiscovery()
+    /** Also re-fetches this device's own Wi-Fi Direct address before scanning - [startPeerDiscovery]
+     *  is the point where discovery permissions are confirmed granted (called from Send's
+     *  LaunchedEffect once accompanist reports allPermissionsGranted), which is usually well
+     *  *after* [wifiDirect] already ran its one-shot address fetch at ViewModel init - before
+     *  permission existed. Without this, the address broadcast over BLE for the rest of the
+     *  session could be stuck on Android's anonymized placeholder from that early, permission-less
+     *  read, silently breaking the BLE fast-connect path for anyone who receives it. */
+    fun startPeerDiscovery() {
+        wifiDirect.refreshOwnDeviceInfo()
+        wifiDirect.startDiscovery()
+    }
     fun stopPeerDiscovery() = wifiDirect.stopDiscovery()
 
     fun connectToPeer(device: WifiP2pDevice, onStatus: (String) -> Unit) {
@@ -741,9 +751,14 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         targetSource.value = TargetSource.QR_PAIR
         if (parsed.isFastConnect && wifiDirect.isFastConnectSupported) {
             pendingQrJoin = true
-            wifiDirect.joinFastGroup(parsed.fastConnectNetworkName!!, parsed.fastConnectPassphrase!!) { _, message ->
+            wifiDirect.joinFastGroup(parsed.fastConnectNetworkName!!, parsed.fastConnectPassphrase!!) { ok, message ->
                 fastConnectStatus.value = message
                 pendingQrJoin = false
+                // Parity with connectToPeer/connectToBleDevice: without this, a join that gets
+                // accepted but then never actually completes (connectionInfo.groupFormed never
+                // arrives) left QR fast-connect as the one path with no recovery - the person
+                // stuck on "Connecting..." forever with no timeout to fall back on.
+                if (ok) armConnectWatchdog()
             }
         }
         return true

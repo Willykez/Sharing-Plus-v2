@@ -154,9 +154,15 @@ class WifiDirectManager(private val context: Context) {
     }
 
     /** A second, more reliable source for [thisDeviceAddress]/[thisDeviceName] than waiting on
-     *  a THIS_DEVICE_CHANGED broadcast that may not fire again once already delivered once. */
+     *  a THIS_DEVICE_CHANGED broadcast that may not fire again once already delivered once.
+     *  Public and re-callable: [start] fires this once at ViewModel init, which is normally
+     *  *before* the person has granted NEARBY_WIFI_DEVICES from the Send screen - so that
+     *  first call frequently captures the anonymized placeholder address and, without a
+     *  second call after permission is actually granted, would broadcast that placeholder
+     *  over BLE to every peer for the rest of the session. Call this again once discovery
+     *  permissions are confirmed (see [com.willyshare.willykez.ui.PulseViewModel.startPeerDiscovery]). */
     @SuppressLint("MissingPermission")
-    private fun refreshOwnDeviceInfo() {
+    fun refreshOwnDeviceInfo() {
         val mgr = manager ?: return
         val ch = channel ?: return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
@@ -168,6 +174,19 @@ class WifiDirectManager(private val context: Context) {
         } catch (_: SecurityException) {
         }
     }
+
+    /** Wi-Fi Direct only needs a MAC to dial `connect()` - it doesn't validate the string
+     *  itself, so a malformed or placeholder address doesn't fail fast, it just hangs the
+     *  connection attempt with zero feedback. [PLACEHOLDER_ADDRESSES] specifically catches the
+     *  well-known Android privacy placeholder ("02:00:00:00:00:00") that `requestDeviceInfo`/
+     *  `THIS_DEVICE_CHANGED` hand back when this app doesn't (yet) hold NEARBY_WIFI_DEVICES -
+     *  which is exactly the address that gets broadcast over BLE to peers in that window, so
+     *  catching it here turns an indefinite "Connecting..." into an immediate, clear message. */
+    private val MAC_REGEX = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+    private val PLACEHOLDER_ADDRESSES = setOf("02:00:00:00:00:00", "00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff")
+
+    fun isWellFormedDeviceAddress(address: String?): Boolean =
+        !address.isNullOrBlank() && MAC_REGEX.matches(address) && address.lowercase() !in PLACEHOLDER_ADDRESSES
 
     fun stop() {
         stopDiscovery()
@@ -238,6 +257,14 @@ class WifiDirectManager(private val context: Context) {
     ) {
         val mgr = manager ?: return onResult(false, "Wi-Fi Direct not supported")
         val ch = channel ?: return onResult(false, "Not initialized")
+        if (!isWellFormedDeviceAddress(address)) {
+            // Bailing here instead of calling connect() anyway is the whole point: an
+            // anonymized/placeholder address would otherwise sit in Wi-Fi Direct's own
+            // negotiation indefinitely with no failure callback at all - this is what used to
+            // read as "the receiver connects, the sender just waits forever."
+            onResult(false, "Couldn't read $displayName's Wi-Fi address yet - try again in a moment")
+            return
+        }
         val config = WifiP2pConfig().apply {
             deviceAddress = address
             wps.setup = WpsInfo.PBC
@@ -389,27 +416,57 @@ class WifiDirectManager(private val context: Context) {
         if (!isFastConnectSupported) {
             return onResult(false, "High-speed mode needs Android 10 or newer")
         }
-        
-        // 1. Build the configuration first
+
         val config = WifiP2pConfig.Builder()
             .setNetworkName(networkName)
             .setPassphrase(passphrase)
             .build()
-            
-        // 2. Set the group owner intent directly on the resulting config object
         // 0 means least inclination to be the Group Owner (Client)
         config.groupOwnerIntent = 0
 
-        try {
-            mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
-                override fun onSuccess() {
-                    onResult(true, "Connecting\u2026")
-                }
+        fun proceedToJoin(attempt: Int = 1) {
+            try {
+                mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        // Same caveat as everywhere else in this file: this only means the
+                        // request was accepted, not that the join actually completed - the
+                        // real confirmation is connectionInfo.groupFormed, observed by
+                        // PulseViewModel's collector. Callers arm their own watchdog off this
+                        // "true" the same way they do for [connect]/[connectByAddress].
+                        onResult(true, "Connecting\u2026")
+                    }
 
-                override fun onFailure(reason: Int) {
-                    onResult(false, "Connection failed (code $reason)")
+                    override fun onFailure(reason: Int) {
+                        // Same BUSY race as connectToAddress: the driver can still be settling
+                        // right after the teardown above completes. One short delayed retry
+                        // before surfacing a real failure.
+                        if (reason == WifiP2pManager.BUSY && attempt < 2) {
+                            android.os.Handler(context.mainLooper).postDelayed({ proceedToJoin(attempt + 1) }, 1200L)
+                        } else {
+                            onResult(false, "Connection failed (code $reason)")
+                        }
+                    }
+                })
+            } catch (e: SecurityException) {
+                onResult(false, "Missing permission to connect")
+            }
+        }
+
+        // Same reasoning as createFastGroup's pre-create teardown: connect() to a fresh group
+        // fails BUSY if this device is still lingering in a previous group/negotiation - the
+        // single most likely case being a re-scan after a first QR attempt didn't pan out.
+        // Without this, a retry scan would silently keep failing BUSY with no indication why.
+        try {
+            mgr.requestGroupInfo(ch) { existingGroup ->
+                if (existingGroup != null) {
+                    mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
+                        override fun onSuccess() = proceedToJoin()
+                        override fun onFailure(reason: Int) = proceedToJoin()
+                    })
+                } else {
+                    proceedToJoin()
                 }
-            })
+            }
         } catch (e: SecurityException) {
             onResult(false, "Missing permission to connect")
         }
