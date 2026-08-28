@@ -98,6 +98,20 @@ class BleNearbyManager(private val context: Context) {
         /** Re-attempted at most this many times per BLE address per advertisement sighting,
          *  so one flaky/unresponsive peer can't spin the scanner in a tight connect loop. */
         private const val MAX_GATT_ATTEMPTS_PER_SIGHTING = 2
+
+        /** A connect/discover/read sequence that hasn't finished within this window is
+         *  abandoned - covers a peer that goes out of range mid-handshake or a GATT stack
+         *  that simply never calls back, neither of which is rare on real hardware. Without
+         *  this, that hung attempt both leaks a native GATT connection (Android caps concurrent
+         *  ones per adapter, typically 4-7) and never releases its slot in [gattAttempts]. */
+        private const val GATT_OP_TIMEOUT_MS = 6_000L
+
+        /** Scan/advertise failures (e.g. ADVERTISE_FAILED_TOO_MANY_ADVERTISERS after an
+         *  unclean previous stop, or a scanner registration hiccup) previously just left BLE
+         *  silently dead for the rest of the session with no recovery. Bounded, backing-off
+         *  auto-retry instead of a permanent give-up. */
+        private const val MAX_RESTART_ATTEMPTS = 3
+        private const val RESTART_BASE_DELAY_MS = 2_000L
     }
 
     private val bluetoothManager: BluetoothManager? =
@@ -121,6 +135,8 @@ class BleNearbyManager(private val context: Context) {
     private val deviceMap = ConcurrentHashMap<String, BleNearbyDevice>()
     private val gattAttempts = ConcurrentHashMap<String, Int>()
     private val gattResolvedAt = ConcurrentHashMap<String, Long>()
+    private var scanRetryCount = 0
+    private var advertiseRetryCount = 0
 
     /** Supplies our own current name, Wi-Fi Direct address, and whether we're free to accept
      *  a transfer right now, at GATT-read time (not cached at construction) since all three
@@ -169,6 +185,8 @@ class BleNearbyManager(private val context: Context) {
 
         val newScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         scope = newScope
+        scanRetryCount = 0
+        advertiseRetryCount = 0
 
         startGattServerAndAdvertising()
         startScanning()
@@ -178,9 +196,21 @@ class BleNearbyManager(private val context: Context) {
                 kotlinx.coroutines.delay(PRUNE_INTERVAL_MS)
                 val now = System.currentTimeMillis()
                 var changed = false
-                deviceMap.entries.removeAll { (_, v) ->
-                    (now - v.lastSeenAtMs > STALE_MS).also { if (it) changed = true }
+                val removed = mutableListOf<String>()
+                deviceMap.entries.removeAll { (addr, v) ->
+                    val stale = now - v.lastSeenAtMs > STALE_MS
+                    if (stale) { changed = true; removed.add(addr) }
+                    stale
                 }
+                // A pruned address starts clean. Without this, a peer whose GATT read failed
+                // twice in a row (radio congestion, momentarily out of range, its own GATT
+                // server briefly busy with someone else) hits MAX_GATT_ATTEMPTS_PER_SIGHTING
+                // and is *permanently* excluded from resolution for the rest of the session -
+                // deviceMap eventually forgets it existed, but gattAttempts never did, so even
+                // a device standing right next to you re-advertising every second would never
+                // get its Wi-Fi Direct address read again. This was very likely the mechanism
+                // behind "the receiver connects, the sender never sees a resolvable address."
+                removed.forEach { gattAttempts.remove(it); gattResolvedAt.remove(it) }
                 if (changed) _nearbyDevices.value = deviceMap.values.sortedByDescending { it.lastSeenAtMs }
             }
         }
@@ -230,26 +260,44 @@ class BleNearbyManager(private val context: Context) {
         advertiser = leAdvertiser
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
+            // HIGH over MEDIUM: this only advertises while the person has a share screen open,
+            // a short deliberate window where being found fast and through a pocket/case
+            // matters far more than the battery cost - the same tradeoff Quick Share makes.
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
             .setConnectable(true)
             .build()
         val data = AdvertiseData.Builder()
             .setIncludeDeviceName(false)
             .addServiceUuid(PARCEL_SERVICE_UUID)
             .build()
-        val cb = object : AdvertiseCallback() {
-            override fun onStartFailure(errorCode: Int) {
-                // Common on devices with no BLE peripheral/advertiser support, or when
-                // another app already holds all available advertise sets - discovery of
-                // OTHER devices (scanning) still works fine, we just won't be found
-                // ourselves over BLE; Wi-Fi Direct discovery remains the fallback either way.
+
+        // Retries only the startAdvertising() call itself, not the GATT server/service setup
+        // above - re-running openGattServer()/addService() on every retry would leak the
+        // previous server and could register the characteristic twice.
+        fun attemptAdvertise() {
+            val cb = object : AdvertiseCallback() {
+                override fun onStartFailure(errorCode: Int) {
+                    // ADVERTISE_FAILED_TOO_MANY_ADVERTISERS after an unclean previous stop, or
+                    // a transient registration hiccup, are both real and both recoverable with
+                    // a short retry - previously this just gave up silently for the session,
+                    // meaning this device could go undiscoverable to everyone else over BLE
+                    // (Wi-Fi Direct's own slower discovery was the only fallback).
+                    if (advertiseRetryCount < MAX_RESTART_ATTEMPTS) {
+                        advertiseRetryCount++
+                        scope?.launch {
+                            kotlinx.coroutines.delay(RESTART_BASE_DELAY_MS * advertiseRetryCount)
+                            attemptAdvertise()
+                        }
+                    }
+                }
+            }
+            advertiseCallback = cb
+            try {
+                leAdvertiser.startAdvertising(settings, data, cb)
+            } catch (_: SecurityException) {
             }
         }
-        advertiseCallback = cb
-        try {
-            leAdvertiser.startAdvertising(settings, data, cb)
-        } catch (_: SecurityException) {
-        }
+        attemptAdvertise()
     }
 
     @SuppressLint("MissingPermission")
@@ -274,9 +322,17 @@ class BleNearbyManager(private val context: Context) {
             }
 
             override fun onScanFailed(errorCode: Int) {
-                // Leave whatever devices are already known in place; the prune loop will
-                // age them out naturally if scanning never recovers. Wi-Fi Direct discovery
-                // (already running independently) is unaffected by a BLE scan failure.
+                // Leave whatever devices are already known in place; a bounded retry below
+                // gives transient failures (a registration hiccup, briefly too many active
+                // scanners) a real chance to recover instead of leaving this device blind to
+                // everyone else over BLE for the rest of the session.
+                if (scanRetryCount < MAX_RESTART_ATTEMPTS) {
+                    scanRetryCount++
+                    scope?.launch {
+                        kotlinx.coroutines.delay(RESTART_BASE_DELAY_MS * scanRetryCount)
+                        startScanning()
+                    }
+                }
             }
         }
         scanCallback = cb
@@ -311,11 +367,22 @@ class BleNearbyManager(private val context: Context) {
         if (!hasConnectPermission()) return
 
         try {
-            result.device.connectGatt(context, false, object : BluetoothGattCallback() {
+            var gattRef: BluetoothGatt? = null
+            val timeoutJob = scope?.launch {
+                kotlinx.coroutines.delay(GATT_OP_TIMEOUT_MS)
+                try { gattRef?.disconnect() } catch (_: Exception) {}
+                try { gattRef?.close() } catch (_: Exception) {}
+                // Release this address's attempt slot immediately instead of making it wait
+                // out the full staleness window - a hang is exactly the case where a quick
+                // retry on the next advertisement is most likely to just work.
+                gattAttempts[address] = 0
+            }
+            gattRef = result.device.connectGatt(context, false, object : BluetoothGattCallback() {
                 override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                     if (newState == BluetoothProfile.STATE_CONNECTED) {
                         try { gatt.discoverServices() } catch (_: SecurityException) {}
                     } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                        timeoutJob?.cancel()
                         try { gatt.close() } catch (_: Exception) {}
                     }
                 }
@@ -323,6 +390,7 @@ class BleNearbyManager(private val context: Context) {
                 override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
                     val characteristic = gatt.getService(SERVICE_UUID)?.getCharacteristic(CHARACTERISTIC_UUID)
                     if (characteristic == null || status != BluetoothGatt.GATT_SUCCESS) {
+                        timeoutJob?.cancel()
                         try { gatt.disconnect() } catch (_: Exception) {}
                         return
                     }
@@ -335,6 +403,7 @@ class BleNearbyManager(private val context: Context) {
                     characteristic: BluetoothGattCharacteristic,
                     status: Int
                 ) {
+                    timeoutJob?.cancel()
                     if (status == BluetoothGatt.GATT_SUCCESS) {
                         decodePayload(characteristic.value)?.let { decoded ->
                             deviceMap[address] = BleNearbyDevice(
