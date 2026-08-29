@@ -5,7 +5,11 @@ import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
 
-@Database(entities = [TransferEntity::class, FileItemEntity::class], version = 4, exportSchema = false)
+// version 5: FileItemEntity gained thumbnailUri (Apps' extracted-icon cache path) -
+// fallbackToDestructiveMigration() below means this clears available_files (a
+// re-populated scan cache, harmless) but also transfers (real history) since Room
+// destructive fallback drops every table in the database, not just the changed one.
+@Database(entities = [TransferEntity::class, FileItemEntity::class], version = 5, exportSchema = false)
 abstract class PulseDatabase : RoomDatabase() {
     abstract fun pulseDao(): PulseDao
 

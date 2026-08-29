@@ -227,7 +227,7 @@ private fun FileGridCell(file: FileItemEntity, onToggle: () -> Unit, onPreview: 
     Column {
         Box {
             FileThumbnail(
-                source = file.uri,
+                source = file.displaySource(),
                 category = file.category,
                 selected = file.isSelected,
                 onClick = onToggle,
@@ -268,7 +268,7 @@ private fun FileListRow(file: FileItemEntity, onToggle: () -> Unit, onPreview: (
         verticalAlignment = Alignment.CenterVertically,
     ) {
         FileThumbnail(
-            source = file.uri,
+            source = file.displaySource(),
             category = file.category,
             selected = file.isSelected,
             onClick = onToggle,

@@ -204,7 +204,7 @@ fun SendScreen(
 
             if (recentDevices.isNotEmpty()) {
                 item { SectionLabel("Recent devices") }
-                items(recentDevices, key = { it.address }) { device ->
+                items(recentDevices, key = { "recent:${it.address}" }) { device ->
                     SparkCard(onClick = {
                         statusMessage = null
                         viewModel.wifiDirect.connectByAddress(device.address, device.name) { ok, msg ->
@@ -248,7 +248,7 @@ fun SendScreen(
             val bleAddresses = blePeers.mapNotNull { it.wifiP2pAddress }.toSet()
             val extraWifiPeers = wifiPeers.filter { it.deviceAddress !in bleAddresses }
 
-            items(blePeers, key = { it.bleAddress }) { device ->
+            items(blePeers, key = { "ble:${it.bleAddress}" }) { device ->
                 SparkCard(onClick = {
                     statusMessage = null
                     viewModel.connectToBleDevice(device) { msg -> statusMessage = msg }
@@ -266,7 +266,7 @@ fun SendScreen(
                 }
             }
 
-            items(extraWifiPeers, key = { it.deviceAddress }) { device ->
+            items(extraWifiPeers, key = { "wifi:${it.deviceAddress}" }) { device ->
                 SparkCard(onClick = {
                     statusMessage = null
                     viewModel.connectToPeer(device) { msg -> statusMessage = msg }
