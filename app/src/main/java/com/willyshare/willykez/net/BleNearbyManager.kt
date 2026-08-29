@@ -182,6 +182,16 @@ class BleNearbyManager(private val context: Context) {
         val enabled = try { ad.isEnabled } catch (_: SecurityException) { return }
         if (!enabled) return
         if (!isSupported) return
+        // Advertising and scanning both already no-op internally without these three
+        // permissions - but without this check here too, start() would still fall through
+        // and mark itself active regardless. Since start() bails immediately whenever
+        // isActive is already true, that false "active" from a permission-less call (e.g.
+        // the bleFastDiscoveryEnabled collector firing at ViewModel init, well before any
+        // permission prompt has run) would then block every future start() from trying again -
+        // including the one meant to fire the moment the Send screen's permission prompt is
+        // actually answered. This was very likely why BLE discovery could stay permanently
+        // empty for the whole session even after granting "Nearby devices".
+        if (!hasScanPermission() || !hasAdvertisePermission() || !hasConnectPermission()) return
 
         val newScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         scope = newScope

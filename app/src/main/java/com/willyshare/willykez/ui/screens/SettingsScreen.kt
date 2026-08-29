@@ -35,7 +35,6 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -250,32 +249,6 @@ private fun AppearanceSheet(
                             label = { Text(style.name.lowercase().replace('_', ' ').replaceFirstChar { it.uppercase() }) },
                         )
                     }
-                }
-            }
-
-            item {
-                SectionLabel("Background")
-                SparkCard {
-                    GroupedRow(
-                        title = "Ambient glow",
-                        subtitle = "Soft color wash behind screens",
-                        showChevron = false,
-                        trailing = { Switch(checked = themeState.useGradient, onCheckedChange = { scope.launch { themePrefs.setUseGradient(it) } }) },
-                    )
-                    GroupedRow(
-                        title = "Motion",
-                        subtitle = "Let the glow drift slowly",
-                        showChevron = false,
-                        trailing = { Switch(checked = themeState.useBackgroundEffects, onCheckedChange = { scope.launch { themePrefs.setUseBackgroundEffects(it) } }) },
-                    )
-                }
-                Column(modifier = Modifier.padding(top = 8.dp)) {
-                    Text("Intensity", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Slider(
-                        value = themeState.shadingIntensity,
-                        onValueChange = { v -> scope.launch { themePrefs.setShadingIntensity(v) } },
-                        valueRange = 0f..1.5f,
-                    )
                 }
             }
         }

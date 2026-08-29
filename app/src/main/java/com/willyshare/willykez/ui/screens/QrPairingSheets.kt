@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.google.accompanist.permissions.ExperimentalPermissionsApi
 import com.google.accompanist.permissions.isGranted
+import com.google.accompanist.permissions.rememberMultiplePermissionsState
 import com.google.accompanist.permissions.rememberPermissionState
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.NotFoundException
@@ -56,17 +57,33 @@ import com.google.zxing.common.HybridBinarizer
 import com.willyshare.willykez.net.QrPairing
 import com.willyshare.willykez.ui.PulseViewModel
 import com.willyshare.willykez.ui.cameraPermission
+import com.willyshare.willykez.ui.discoveryPermissions
 import com.willyshare.willykez.ui.theme.ReadoutStyle
 import com.willyshare.willykez.ui.theme.SparkShapes
 import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
 
+@OptIn(ExperimentalPermissionsApi::class)
 @Composable
 fun MyQrBottomSheet(viewModel: PulseViewModel, onDismiss: () -> Unit) {
     val payload by viewModel.myQrPayload.collectAsState()
     val highSpeedMode by viewModel.highSpeedMode.collectAsState()
     val fastConnectStatus by viewModel.fastConnectStatus.collectAsState()
     val isFastConnectSupported = viewModel.isFastConnectSupported
+
+    // Wi-Fi Direct group creation (what actually backs this QR code) needs the same
+    // permissions Send's discovery does. PulseViewModel builds the very first QR at ViewModel
+    // init, well before the person has ever seen a permission prompt - so that first attempt
+    // reliably fails permission-less and the failure just sits there, since nothing else was
+    // re-triggering it. Requesting here and refreshing once granted actually retries it with
+    // permission this time, instead of leaving that stale first failure on screen forever.
+    val permState = rememberMultiplePermissionsState(discoveryPermissions)
+    androidx.compose.runtime.LaunchedEffect(permState.allPermissionsGranted) {
+        if (permState.allPermissionsGranted) viewModel.refreshMyQrPayload()
+    }
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        if (!permState.allPermissionsGranted) permState.launchMultiplePermissionRequest()
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -115,8 +132,16 @@ fun MyQrBottomSheet(viewModel: PulseViewModel, onDismiss: () -> Unit) {
                     Switch(checked = highSpeedMode, onCheckedChange = { viewModel.setHighSpeedMode(it) })
                 }
             }
-            fastConnectStatus?.let {
-                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            when {
+                !permState.allPermissionsGranted -> Text(
+                    "Nearby-device permission is needed for fast pairing - the plain QR code above still works without it.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                )
+                else -> fastConnectStatus?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         }
     }
