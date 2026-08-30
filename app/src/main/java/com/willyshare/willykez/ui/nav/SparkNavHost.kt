@@ -28,6 +28,7 @@ import com.willyshare.willykez.ui.screens.BrowseScreen
 import com.willyshare.willykez.ui.screens.DashboardScreen
 import com.willyshare.willykez.ui.screens.HistoryScreen
 import com.willyshare.willykez.ui.screens.OnboardingScreen
+import com.willyshare.willykez.ui.screens.PermissionsScreen
 import com.willyshare.willykez.ui.screens.ReceiveScreen
 import com.willyshare.willykez.ui.screens.SelectFilesScreen
 import com.willyshare.willykez.ui.screens.SendScreen
@@ -39,7 +40,14 @@ fun SparkApp(viewModel: PulseViewModel) {
     val context = LocalContext.current
     val navController = rememberNavController()
     val pinConfirmation by viewModel.pinConfirmation.collectAsState()
-    val startDestination = if (OnboardingPrefs.hasOnboarded(context)) Routes.DASHBOARD else Routes.ONBOARDING
+    val startDestination = when {
+        !OnboardingPrefs.hasOnboarded(context) -> Routes.ONBOARDING
+        // Covers both a fresh install (right after onboarding) and someone updating from a
+        // version that predates this screen - either way, they land here exactly once until
+        // they get through it or explicitly skip it.
+        !OnboardingPrefs.hasRequestedPermissions(context) -> Routes.PERMISSIONS
+        else -> Routes.DASHBOARD
+    }
 
     Box {
         Scaffold(
@@ -74,7 +82,13 @@ fun SparkApp(viewModel: PulseViewModel) {
                     composable(Routes.ONBOARDING) {
                         OnboardingScreen(onDone = {
                             OnboardingPrefs.setOnboarded(context)
-                            navController.navigate(Routes.DASHBOARD) { popUpTo(Routes.ONBOARDING) { inclusive = true } }
+                            navController.navigate(Routes.PERMISSIONS) { popUpTo(Routes.ONBOARDING) { inclusive = true } }
+                        })
+                    }
+                    composable(Routes.PERMISSIONS) {
+                        PermissionsScreen(onDone = {
+                            OnboardingPrefs.setRequestedPermissions(context)
+                            navController.navigate(Routes.DASHBOARD) { popUpTo(Routes.PERMISSIONS) { inclusive = true } }
                         })
                     }
                     composable(Routes.DASHBOARD) {

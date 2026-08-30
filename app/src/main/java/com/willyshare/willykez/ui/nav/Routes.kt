@@ -9,6 +9,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 object Routes {
     const val SPLASH = "splash"
     const val ONBOARDING = "onboarding"
+    const val PERMISSIONS = "permissions"
     const val DASHBOARD = "dashboard"
     const val SEND = "send"
     const val RECEIVE = "receive"
