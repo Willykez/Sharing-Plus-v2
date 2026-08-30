@@ -108,7 +108,10 @@ fun SendScreen(
     // stuck on an empty Nearby Devices list forever, since the system dialog will never
     // reappear and nothing else in this screen was telling them why.
     val permanentlyDenied = hasRequestedPermsOnce && !permState.allPermissionsGranted &&
-        permState.permissions.any { !it.status.isGranted && !it.status.shouldShowRationale }
+        permState.permissions.any { p ->
+            val status = p.status
+            status is com.google.accompanist.permissions.PermissionStatus.Denied && !status.shouldShowRationale
+        }
 
     // Once linked, jump straight to Transferring if files are already queued (share-intent
     // or a picker/browser cart from before Send was even opened) - otherwise wait for the
