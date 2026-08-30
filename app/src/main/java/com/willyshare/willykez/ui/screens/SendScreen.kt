@@ -88,6 +88,7 @@ fun SendScreen(
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var showScanSheet by remember { mutableStateOf(false) }
 
+    var hasRequestedPermsOnce by remember { mutableStateOf(false) }
     val permState = rememberMultiplePermissionsState(discoveryPermissions)
     LaunchedEffect(permState.allPermissionsGranted) {
         if (permState.allPermissionsGranted) {
@@ -95,7 +96,19 @@ fun SendScreen(
             viewModel.refreshBle()
         }
     }
-    LaunchedEffect(Unit) { if (!permState.allPermissionsGranted) permState.launchMultiplePermissionRequest() }
+    LaunchedEffect(Unit) {
+        if (!permState.allPermissionsGranted) {
+            permState.launchMultiplePermissionRequest()
+            hasRequestedPermsOnce = true
+        }
+    }
+    // shouldShowRationale is also false before ever asking, so on its own it can't tell
+    // "permanently denied" apart from "never asked yet" - hasRequestedPermsOnce is what
+    // narrows it down. Without this, someone who denies with "Don't ask again" gets silently
+    // stuck on an empty Nearby Devices list forever, since the system dialog will never
+    // reappear and nothing else in this screen was telling them why.
+    val permanentlyDenied = hasRequestedPermsOnce && !permState.allPermissionsGranted &&
+        permState.permissions.any { !it.status.isGranted && !it.status.shouldShowRationale }
 
     // Once linked, jump straight to Transferring if files are already queued (share-intent
     // or a picker/browser cart from before Send was even opened) - otherwise wait for the
@@ -132,6 +145,21 @@ fun SendScreen(
             contentPadding = PaddingValues(20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
+            if (permanentlyDenied) {
+                item {
+                    InlineActionBanner(
+                        message = "Nearby-device permission was denied - needed to find or connect to other devices",
+                        actionLabel = "Open Settings",
+                        onAction = {
+                            context.startActivity(
+                                android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                                    .setData(android.net.Uri.fromParts("package", context.packageName, null))
+                            )
+                        },
+                    )
+                }
+            }
+
             if (!WifiEnableHelper.isWifiEnabled(context)) {
                 item {
                     InlineActionBanner(

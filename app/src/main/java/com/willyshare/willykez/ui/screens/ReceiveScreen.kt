@@ -30,6 +30,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.willyshare.willykez.ui.LinkState
@@ -116,8 +117,10 @@ fun ReceiveScreen(viewModel: PulseViewModel, onBack: () -> Unit, onSendToConnect
             if (connectedPeerIp != null) {
                 item {
                     Button(onClick = onSendToConnectedPeer, modifier = Modifier.fillMaxWidth()) {
-                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.height(18.dp))
-                        Text("  Send files to them too")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Text("Send files to them too")
+                        }
                     }
                 }
             }

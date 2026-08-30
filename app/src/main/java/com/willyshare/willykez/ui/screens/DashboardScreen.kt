@@ -85,12 +85,16 @@ fun DashboardScreen(viewModel: PulseViewModel, onSend: () -> Unit, onReceive: ()
                     modifier = Modifier.weight(1f).height(56.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
                 ) {
-                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.height(18.dp))
-                    Text("  Send")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text("Send")
+                    }
                 }
                 OutlinedButton(onClick = onReceive, modifier = Modifier.weight(1f).height(56.dp)) {
-                    Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.height(18.dp))
-                    Text("  Receive")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text("Receive")
+                    }
                 }
             }
         }

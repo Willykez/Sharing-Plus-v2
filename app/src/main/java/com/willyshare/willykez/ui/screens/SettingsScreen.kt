@@ -73,6 +73,12 @@ fun SettingsScreen(viewModel: PulseViewModel) {
     val scope = rememberCoroutineScope()
     val themePrefs = remember { ThemePrefs(context) }
     val themeState by themePrefs.state.collectAsState(initial = ThemeState())
+    // PackageManager lookups aren't free - this doesn't change during the screen's lifetime,
+    // so there's no reason to repeat it on every recomposition (a Switch toggle elsewhere on
+    // this same screen would otherwise trigger it again for no reason).
+    val versionName = remember {
+        runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "\u2013"
+    }
 
     val receiveTreeUri by viewModel.receiveTreeUri.collectAsState()
     val bleFastDiscovery by viewModel.bleFastDiscoveryEnabled.collectAsState()
@@ -149,7 +155,7 @@ fun SettingsScreen(viewModel: PulseViewModel) {
                 SparkCard {
                     GroupedRow(
                         title = "Version",
-                        subtitle = runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "\u2013",
+                        subtitle = versionName,
                         leadingIcon = Icons.Filled.Info,
                         showChevron = false,
                     )
@@ -262,9 +268,12 @@ private fun ColorSwatch(color: androidx.compose.ui.graphics.Color, label: String
             modifier = Modifier
                 .size(48.dp)
                 .clip(CircleShape)
-                .background(
-                    if (gradientEdges) Brush.sweepGradient(listOf(BeaconColors.thisDevice, BeaconColors.peerDevice, BeaconColors.thisDevice))
-                    else Brush.linearGradient(listOf(color, color))
+                .then(
+                    if (gradientEdges) {
+                        Modifier.background(Brush.sweepGradient(listOf(BeaconColors.thisDevice, BeaconColors.peerDevice, BeaconColors.thisDevice)))
+                    } else {
+                        Modifier.background(color)
+                    }
                 )
                 .clickable(onClick = onClick),
             contentAlignment = Alignment.Center,

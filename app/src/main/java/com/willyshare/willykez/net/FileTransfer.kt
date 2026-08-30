@@ -367,6 +367,9 @@ class FileReceiveServer(
                 }
                 aggregator.emit()
                 true
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                aggregator.setError("Cancelled")
+                false
             } catch (t: Throwable) {
                 aggregator.setError(t.message ?: "Pull failed")
                 false
@@ -527,6 +530,14 @@ class FileSenderClient(private val context: Context) {
             val success = results.all { it }
             aggregator.emit()
             success
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            // Reported through the same error slot as a real failure (there's no separate
+            // "cancelled" terminal state), but with an honest, human message instead of
+            // whatever CancellationException's own internal message happens to be.
+            aggregator.setConnecting(false)
+            aggregator.setError("Cancelled")
+            aggregator.emit()
+            false
         } catch (t: Throwable) {
             aggregator.setConnecting(false)
             aggregator.setError(t.message ?: "Transfer failed")

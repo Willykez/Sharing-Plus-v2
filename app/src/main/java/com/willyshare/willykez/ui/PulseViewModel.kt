@@ -225,6 +225,12 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     // ---- Send flow progress ----
     val sendProgress: StateFlow<TransferProgress> = fileSender.progress
 
+    /** Which of [sendProgress]/[receiveProgress] the Transferring screen should actually read -
+     *  set the instant a session starts, not inferred after the fact from which progress flow
+     *  happens to have a non-zero total yet (both can legitimately read zero for a moment right
+     *  after the handshake, before the first byte count arrives). */
+    val currentSessionIsPull = MutableStateFlow(false)
+
     val myQrPayload = MutableStateFlow<String?>(null)
     /** "High-speed Mode" toggle (mirrors Xender's): creates our own 5GHz Wi-Fi Direct
      *  group instead of relying on whatever Wi-Fi network happens to be shared. */
@@ -1000,6 +1006,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
             onComplete(false)
             return
         }
+        currentSessionIsPull.value = true
         SparkTransferService.start(appContext)
         acquireTransferWakeLock()
         transferJob = viewModelScope.launch {
@@ -1056,6 +1063,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
             onComplete(false)
             return
         }
+        currentSessionIsPull.value = false
         SparkTransferService.start(appContext)
         acquireTransferWakeLock()
         transferJob = viewModelScope.launch {

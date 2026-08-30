@@ -125,9 +125,12 @@ fun MyQrBottomSheet(viewModel: PulseViewModel, onDismiss: () -> Unit) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    androidx.compose.foundation.layout.Row(verticalAlignment = Alignment.CenterVertically) {
+                    androidx.compose.foundation.layout.Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Icon(Icons.Filled.Bolt, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Text("  High-speed mode", style = MaterialTheme.typography.bodyMedium)
+                        Text("High-speed mode", style = MaterialTheme.typography.bodyMedium)
                     }
                     Switch(checked = highSpeedMode, onCheckedChange = { viewModel.setHighSpeedMode(it) })
                 }

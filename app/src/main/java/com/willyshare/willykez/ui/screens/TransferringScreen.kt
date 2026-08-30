@@ -18,6 +18,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -29,7 +30,6 @@ import androidx.compose.ui.unit.dp
 import com.willyshare.willykez.net.FileProgressItem
 import com.willyshare.willykez.ui.LinkState
 import com.willyshare.willykez.ui.PulseViewModel
-import com.willyshare.willykez.ui.TargetSource
 import com.willyshare.willykez.ui.components.FlowDirection
 import com.willyshare.willykez.ui.components.SignalLinkWithLabels
 import com.willyshare.willykez.ui.components.SparkCard
@@ -40,23 +40,27 @@ import com.willyshare.willykez.ui.components.formatSpeed
 fun TransferringScreen(viewModel: PulseViewModel, onDone: () -> Unit) {
     val linkState by viewModel.linkState.collectAsState()
     val targetName by viewModel.targetName.collectAsState()
-    val targetSource by viewModel.targetSource.collectAsState()
     val sendProgress by viewModel.sendProgress.collectAsState()
     val receiveProgress by viewModel.receiveProgress.collectAsState()
     val thisDeviceName by viewModel.thisDeviceName.collectAsState()
+    // Set once, the instant startPullSession()/startTransferSession() is called - not inferred
+    // after the fact from which progress flow happens to have a non-zero total yet. Both can
+    // legitimately still read zero for a moment right after the handshake completes, before the
+    // first byte count arrives, which made the old heuristic momentarily pick the wrong one.
+    val isPull by viewModel.currentSessionIsPull.collectAsState()
 
-    // A pull session receives files even though this device initiated it - the meaningful
-    // split for "which progress flow to read" is push-vs-pull, not who dialed out.
-    val isPull = targetSource == TargetSource.QR_PAIR && receiveProgress.overallTotal > 0 && sendProgress.overallTotal == 0L
     val progress = if (isPull) receiveProgress else sendProgress
     val direction = if (isPull) FlowDirection.FROM_PEER else FlowDirection.TO_PEER
     val done = progress.isComplete && progress.error == null
+    val failed = progress.error != null
+    val active = !done && !failed
 
     Column(modifier = Modifier.fillMaxSize().padding(20.dp)) {
         Text(
             when {
                 done -> "Done"
-                progress.error != null -> "Transfer failed"
+                progress.error == "Cancelled" -> "Cancelled"
+                failed -> "Transfer failed"
                 progress.isConnecting -> "Connecting\u2026"
                 else -> if (isPull) "Receiving" else "Sending"
             },
@@ -67,12 +71,12 @@ fun TransferringScreen(viewModel: PulseViewModel, onDone: () -> Unit) {
         SparkCard {
             Column(modifier = Modifier.padding(20.dp)) {
                 SignalLinkWithLabels(
-                    state = if (done || progress.error != null) LinkState.CONNECTED else LinkState.TRANSFERRING,
+                    state = if (done || failed) LinkState.CONNECTED else LinkState.TRANSFERRING,
                     peerLabel = targetName ?: "Nearby device",
                     thisLabel = thisDeviceName,
                     direction = direction,
                     caption = when {
-                        progress.error != null -> progress.error
+                        failed -> progress.error
                         done -> "Transfer complete"
                         progress.overallTotal > 0 -> formatSpeed(progress.overallSpeed)
                         else -> null
@@ -104,8 +108,12 @@ fun TransferringScreen(viewModel: PulseViewModel, onDone: () -> Unit) {
             items(progress.files, key = { it.key }) { file -> FileProgressRow(file) }
         }
 
-        if (done || progress.error != null) {
-            Button(onClick = onDone, modifier = Modifier.fillMaxWidth()) { Text("Done") }
+        when {
+            active -> OutlinedButton(
+                onClick = { viewModel.cancelTransferSession() },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Cancel") }
+            else -> Button(onClick = onDone, modifier = Modifier.fillMaxWidth()) { Text("Done") }
         }
     }
 }
@@ -113,7 +121,11 @@ fun TransferringScreen(viewModel: PulseViewModel, onDone: () -> Unit) {
 @Composable
 private fun FileProgressRow(file: FileProgressItem) {
     SparkCard {
-        Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier.padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(file.name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
                 if (!file.isComplete) {
@@ -124,7 +136,6 @@ private fun FileProgressRow(file: FileProgressItem) {
                     )
                 }
             }
-            Spacer(Modifier.height(0.dp))
             if (file.isComplete) {
                 Icon(Icons.Filled.CheckCircle, contentDescription = "Done", tint = MaterialTheme.colorScheme.primary)
             } else {
