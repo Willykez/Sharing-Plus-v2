@@ -9,23 +9,23 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,29 +33,84 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.google.accompanist.permissions.ExperimentalPermissionsApi
+import com.google.accompanist.permissions.isGranted
+import com.google.accompanist.permissions.rememberMultiplePermissionsState
 import com.willyshare.willykez.ui.LinkState
 import com.willyshare.willykez.ui.PulseViewModel
-import com.willyshare.willykez.ui.components.SignalLinkWithLabels
+import com.willyshare.willykez.ui.components.ConnectionStatusCard
+import com.willyshare.willykez.ui.components.FlowDirection
+import com.willyshare.willykez.ui.components.InlineActionBanner
 import com.willyshare.willykez.ui.components.SparkCard
-import com.willyshare.willykez.ui.components.formatBytes
-import com.willyshare.willykez.ui.components.formatSpeed
+import com.willyshare.willykez.ui.discoveryPermissions
+import com.willyshare.willykez.util.BluetoothEnableHelper
+import com.willyshare.willykez.util.WifiEnableHelper
 
+/**
+ * Deliberately mirrors Send's structure line for line where the two roles overlap - same
+ * discovery-permission gate (Receive needs it too, for BLE advertising/being found), same
+ * [ConnectionStatusCard] for the connecting/connected phase, same hand-off to
+ * [TransferringScreen] the moment bytes actually start moving. The two screens used to diverge
+ * here in ways that turned out to just be bugs, not intentional differences.
+ */
+@OptIn(ExperimentalPermissionsApi::class)
 @Composable
-fun ReceiveScreen(viewModel: PulseViewModel, onBack: () -> Unit, onSendToConnectedPeer: () -> Unit) {
+fun ReceiveScreen(
+    viewModel: PulseViewModel,
+    onBack: () -> Unit,
+    onSendToConnectedPeer: () -> Unit,
+    onTransferring: () -> Unit,
+) {
+    val context = LocalContext.current
     val linkState by viewModel.linkState.collectAsState()
     val isListening by viewModel.isListening.collectAsState()
     val senderConnected by viewModel.senderConnected.collectAsState()
     val connectedPeerIp by viewModel.connectedPeerIp.collectAsState()
-    val progress by viewModel.receiveProgress.collectAsState()
     val thisDeviceName by viewModel.thisDeviceName.collectAsState()
+    val bleFastDiscovery by viewModel.bleFastDiscoveryEnabled.collectAsState()
 
     var showMyQr by remember { mutableStateOf(false) }
+    var hasRequestedPermsOnce by remember { mutableStateOf(false) }
+
+    // Same permission set Send requests, for the same underlying reason: being found over
+    // BLE/Wi-Fi Direct needs it just as much as finding someone else does. Previously only
+    // Send ever asked, so arriving here first (many people's first tap is "Receive", not
+    // "Send") could leave this device silently unadvertised with no explanation at all.
+    val permState = rememberMultiplePermissionsState(discoveryPermissions)
+    LaunchedEffect(Unit) {
+        if (!permState.allPermissionsGranted) {
+            permState.launchMultiplePermissionRequest()
+            hasRequestedPermsOnce = true
+        }
+    }
+    val permanentlyDenied = hasRequestedPermsOnce && !permState.allPermissionsGranted &&
+        permState.permissions.any { p ->
+            val status = p.status
+            status is com.google.accompanist.permissions.PermissionStatus.Denied && !status.shouldShowRationale
+        }
+
+    // The moment an inbound transfer actually starts, hand off to the same full Transferring
+    // screen Send uses - this used to never happen; Receive just stayed put showing its own
+    // smaller inline progress bar with no per-file breakdown, a genuinely different experience
+    // for what is, from bytes-on-the-wire's perspective, the exact same kind of event.
+    LaunchedEffect(linkState) {
+        if (linkState == LinkState.TRANSFERRING) {
+            viewModel.currentSessionIsPull.value = true
+            onTransferring()
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         TopAppBar(
             title = { Text("Receive") },
-            navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") } },
+            navigationIcon = {
+                IconButton(onClick = {
+                    viewModel.resetConnection()
+                    onBack()
+                }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
+            },
         )
 
         if (showMyQr) {
@@ -67,35 +122,54 @@ fun ReceiveScreen(viewModel: PulseViewModel, onBack: () -> Unit, onSendToConnect
             contentPadding = PaddingValues(20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            item {
-                SparkCard {
-                    Column(modifier = Modifier.padding(20.dp)) {
-                        SignalLinkWithLabels(
-                            state = linkState,
-                            peerLabel = if (senderConnected || linkState == LinkState.TRANSFERRING) "Nearby device" else "Waiting\u2026",
-                            thisLabel = thisDeviceName,
-                            caption = when {
-                                linkState == LinkState.TRANSFERRING -> "Receiving\u2026 ${formatSpeed(progress.overallSpeed)}"
-                                senderConnected -> "Connected - waiting for files"
-                                isListening -> "Ready to receive - keep this open"
-                                else -> "Starting\u2026"
-                            },
-                        )
-                        if (linkState == LinkState.TRANSFERRING && progress.overallTotal > 0) {
-                            Spacer(Modifier.height(16.dp))
-                            LinearProgressIndicator(
-                                progress = { (progress.overallBytes.toFloat() / progress.overallTotal).coerceIn(0f, 1f) },
-                                modifier = Modifier.fillMaxWidth(),
+            if (permanentlyDenied) {
+                item {
+                    InlineActionBanner(
+                        message = "Nearby-device permission was denied - other devices won't be able to find you",
+                        actionLabel = "Open Settings",
+                        onAction = {
+                            context.startActivity(
+                                android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                                    .setData(android.net.Uri.fromParts("package", context.packageName, null))
                             )
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                "${formatBytes(progress.overallBytes)} of ${formatBytes(progress.overallTotal)}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
+                        },
+                    )
                 }
+            }
+
+            if (!WifiEnableHelper.isWifiEnabled(context)) {
+                item {
+                    InlineActionBanner(
+                        message = "Wi-Fi is off - needed so others can reach you",
+                        actionLabel = "Enable",
+                        onAction = { context.startActivity(WifiEnableHelper.requestEnable(context)) },
+                        icon = Icons.Filled.Wifi,
+                    )
+                }
+            }
+            if (!BluetoothEnableHelper.isBluetoothEnabled(context) && bleFastDiscovery) {
+                item {
+                    InlineActionBanner(
+                        message = "Bluetooth is off - turning it on helps others find you faster",
+                        actionLabel = "Enable",
+                        onAction = { context.startActivity(BluetoothEnableHelper.requestEnableIntent()) },
+                        icon = Icons.Filled.Bluetooth,
+                    )
+                }
+            }
+
+            item {
+                ConnectionStatusCard(
+                    linkState = linkState,
+                    peerLabel = if (senderConnected) "Nearby device" else "Waiting\u2026",
+                    thisLabel = thisDeviceName,
+                    direction = FlowDirection.FROM_PEER,
+                    caption = when {
+                        senderConnected -> "Connected - waiting for files"
+                        isListening -> "Ready to receive - keep this open"
+                        else -> "Starting\u2026"
+                    },
+                )
             }
 
             item {

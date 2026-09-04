@@ -53,9 +53,10 @@ import com.willyshare.willykez.ui.LinkState
 import com.willyshare.willykez.ui.PulseViewModel
 import com.willyshare.willykez.ui.TargetSource
 import com.willyshare.willykez.ui.components.GroupedRow
+import com.willyshare.willykez.ui.components.ConnectionStatusCard
+import com.willyshare.willykez.ui.components.FlowDirection
 import com.willyshare.willykez.ui.components.InlineActionBanner
 import com.willyshare.willykez.ui.components.SectionLabel
-import com.willyshare.willykez.ui.components.SignalLinkWithLabels
 import com.willyshare.willykez.ui.components.SparkCard
 import com.willyshare.willykez.ui.discoveryPermissions
 import com.willyshare.willykez.util.BluetoothEnableHelper
@@ -84,6 +85,7 @@ fun SendScreen(
     val hasPendingCart by viewModel.hasPendingCart.collectAsState()
     val connectTimeout by viewModel.connectTimeoutMessage.collectAsState()
     val bleFastDiscovery by viewModel.bleFastDiscoveryEnabled.collectAsState()
+    val thisDeviceName by viewModel.thisDeviceName.collectAsState()
 
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var showScanSheet by remember { mutableStateOf(false) }
@@ -127,7 +129,10 @@ fun SendScreen(
         TopAppBar(
             title = { Text("Send") },
             navigationIcon = {
-                IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
+                IconButton(onClick = {
+                    viewModel.resetConnection()
+                    onBack()
+                }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
             },
         )
 
@@ -176,20 +181,18 @@ fun SendScreen(
 
             if (linkState != LinkState.IDLE) {
                 item {
-                    SparkCard {
-                        Column(modifier = Modifier.padding(16.dp)) {
-                            SignalLinkWithLabels(
-                                state = linkState,
-                                peerLabel = targetName ?: "Nearby device",
-                                caption = when (linkState) {
-                                    LinkState.RESOLVING -> "Identifying\u2026"
-                                    LinkState.CONNECTED -> if (!hasPendingCart) "Linked - pick files below to send" else "Connecting to transfer\u2026"
-                                    LinkState.TRANSFERRING -> "Sending\u2026"
-                                    else -> ""
-                                },
-                            )
-                        }
-                    }
+                    ConnectionStatusCard(
+                        linkState = linkState,
+                        peerLabel = targetName ?: "Nearby device",
+                        thisLabel = thisDeviceName,
+                        direction = FlowDirection.TO_PEER,
+                        caption = when (linkState) {
+                            LinkState.RESOLVING -> "Identifying\u2026"
+                            LinkState.CONNECTED -> if (!hasPendingCart) "Linked - pick files below to send" else "Connecting to transfer\u2026"
+                            LinkState.TRANSFERRING -> "Sending\u2026"
+                            else -> ""
+                        },
+                    )
                 }
             }
 

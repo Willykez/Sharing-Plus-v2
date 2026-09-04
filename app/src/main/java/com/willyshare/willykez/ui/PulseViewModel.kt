@@ -1107,6 +1107,11 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         transferJob?.cancel()
         transferJob = null
         releaseTransferWakeLock()
+        // transferJob is only ever set for the two paths this device itself initiated
+        // (startTransferSession/startPullSession) - a passive receive (someone else connected
+        // and pushed to us) never touches it, so without this line Cancel silently did nothing
+        // for that case despite appearing on the same screen with the same button.
+        fileReceiver.disconnectCurrent()
         // Not stopping the service - same reasoning as above, receiving stays up.
     }
 

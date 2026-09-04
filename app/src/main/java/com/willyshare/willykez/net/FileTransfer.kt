@@ -269,8 +269,26 @@ class FileReceiveServer(
 
     @Volatile private var serverChannel: ServerSocketChannel? = null
     @Volatile private var running = false
+    @Volatile private var activeChannel: SocketChannel? = null
+    // A single shared flag rather than per-connection state - correct for this app's normal
+    // one-sender-at-a-time usage, but if multiple sends were ever accepted concurrently, a
+    // deliberate disconnect of one would mislabel the others' errors as "Cancelled" too. Not
+    // worth the bookkeeping for a case that doesn't currently happen.
+    @Volatile private var cancelledByUser = false
     private val pool = Executors.newCachedThreadPool()
     private val activeStreams = AtomicLong(0)
+
+    /** Closes whatever connection is currently being received from, if any - the receiving
+     *  side's equivalent of cancelling a send. Deliberately doesn't touch [running]/[stop] at
+     *  all: this device stays listening for the next connection, only the current one is torn
+     *  down. Backs the Cancel action on the Transferring screen for a passive (someone pushed
+     *  to me) receive - previously that button only ever cancelled [PulseViewModel]'s own
+     *  transferJob, which is never even set for this case, so Cancel silently did nothing. */
+    fun disconnectCurrent() {
+        cancelledByUser = true
+        try { activeChannel?.close() } catch (_: Exception) {
+        }
+    }
 
     fun start(onFileReceived: (String, Long) -> Unit) {
         if (running) return
@@ -294,6 +312,8 @@ class FileReceiveServer(
                     s.receiveBufferSize = SOCKET_BUF
                     activeStreams.incrementAndGet()
                     _senderConnected.value = true
+                    activeChannel = client
+                    cancelledByUser = false
                     s.inetAddress?.hostAddress?.let { _lastPeerIp.value = it }
                     pool.execute {
                         try {
@@ -306,9 +326,13 @@ class FileReceiveServer(
                                 }
                             }
                         } catch (t: Throwable) {
-                            aggregator.setError(t.message ?: "Receive failed")
+                            // A deliberate disconnectCurrent() surfaces here as a plain closed-
+                            // channel IOException same as any other dropped connection would -
+                            // cancelledByUser is what tells the two apart for the error message.
+                            aggregator.setError(if (cancelledByUser) "Cancelled" else (t.message ?: "Receive failed"))
                         } finally {
                             if (activeStreams.decrementAndGet() == 0L) _senderConnected.value = false
+                            activeChannel = null
                         }
                     }
                 }

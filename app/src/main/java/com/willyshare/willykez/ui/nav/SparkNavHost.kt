@@ -115,6 +115,7 @@ fun SparkApp(viewModel: PulseViewModel) {
                                 viewModel.prepareSendToConnectedPeer()
                                 navController.navigate(Routes.SEND)
                             },
+                            onTransferring = { navController.navigate(Routes.TRANSFERRING) },
                         )
                     }
                     composable(Routes.SELECT_FILES) {
