@@ -198,3 +198,26 @@ fun formatSpeed(bytesPerSec: Double): String {
     if (bytesPerSec <= 0) return ""
     return formatBytes(bytesPerSec.toLong()) + "/s"
 }
+
+/** "2m 15s", "45s", "1h 5m" - never seconds AND hours together, that's more precision than an
+ *  ETA this noisy (speed swings constantly on real Wi-Fi Direct links) can actually promise. */
+fun formatDuration(totalSeconds: Long): String {
+    if (totalSeconds <= 0) return ""
+    val h = totalSeconds / 3600
+    val m = (totalSeconds % 3600) / 60
+    val s = totalSeconds % 60
+    return when {
+        h > 0 -> "%dh %dm".format(h, m)
+        m > 0 -> "%dm %ds".format(m, s)
+        else -> "%ds".format(s)
+    }
+}
+
+/** Seconds remaining at the current speed, or null when there's not yet enough signal to
+ *  estimate (no speed reading yet, or nothing left to send). */
+fun etaSeconds(overallBytes: Long, overallTotal: Long, overallSpeed: Double): Long? {
+    if (overallSpeed <= 0 || overallTotal <= 0) return null
+    val remaining = (overallTotal - overallBytes).coerceAtLeast(0)
+    if (remaining == 0L) return null
+    return (remaining / overallSpeed).toLong()
+}

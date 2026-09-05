@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -33,7 +34,9 @@ import com.willyshare.willykez.ui.PulseViewModel
 import com.willyshare.willykez.ui.components.FlowDirection
 import com.willyshare.willykez.ui.components.SignalLinkWithLabels
 import com.willyshare.willykez.ui.components.SparkCard
+import com.willyshare.willykez.ui.components.etaSeconds
 import com.willyshare.willykez.ui.components.formatBytes
+import com.willyshare.willykez.ui.components.formatDuration
 import com.willyshare.willykez.ui.components.formatSpeed
 
 @Composable
@@ -54,6 +57,12 @@ fun TransferringScreen(viewModel: PulseViewModel, onDone: () -> Unit) {
     val done = progress.isComplete && progress.error == null
     val failed = progress.error != null
     val active = !done && !failed
+    val filesDone = progress.files.count { it.isComplete }
+    val filesTotal = progress.files.size
+    val eta = etaSeconds(progress.overallBytes, progress.overallTotal, progress.overallSpeed)
+    val overallPercent = if (progress.overallTotal > 0) {
+        ((progress.overallBytes.toFloat() / progress.overallTotal) * 100).toInt().coerceIn(0, 100)
+    } else 0
 
     Column(modifier = Modifier.fillMaxSize().padding(20.dp)) {
         Text(
@@ -66,6 +75,25 @@ fun TransferringScreen(viewModel: PulseViewModel, onDone: () -> Unit) {
             },
             style = MaterialTheme.typography.headlineMedium,
         )
+        // "3 of 12 files" - the thing people actually glance at to gauge how much is left,
+        // distinct from the byte-level progress bar below it which reads less intuitively at
+        // a glance ("840 MB of 2.1 GB" says less at a glance than "3 of 12 files").
+        if (filesTotal > 0 && active) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(
+                    "$filesDone of $filesTotal files",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (progress.overallTotal > 0) {
+                    Text(
+                        "$overallPercent%",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
         Spacer(Modifier.height(20.dp))
 
         SparkCard {
@@ -78,7 +106,10 @@ fun TransferringScreen(viewModel: PulseViewModel, onDone: () -> Unit) {
                     caption = when {
                         failed -> progress.error
                         done -> "Transfer complete"
-                        progress.overallTotal > 0 -> formatSpeed(progress.overallSpeed)
+                        progress.overallTotal > 0 -> buildString {
+                            append(formatSpeed(progress.overallSpeed))
+                            eta?.let { append(" \u00b7 ") ; append(formatDuration(it)); append(" left") }
+                        }
                         else -> null
                     },
                 )
@@ -90,7 +121,7 @@ fun TransferringScreen(viewModel: PulseViewModel, onDone: () -> Unit) {
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "${formatBytes(progress.overallBytes)} of ${formatBytes(progress.overallTotal)}",
+                        "${formatBytes(progress.overallBytes)} of ${formatBytes(progress.overallTotal)} \u00b7 $overallPercent%",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -120,6 +151,10 @@ fun TransferringScreen(viewModel: PulseViewModel, onDone: () -> Unit) {
 
 @Composable
 private fun FileProgressRow(file: FileProgressItem) {
+    val filePercent = if (file.totalBytes > 0) {
+        ((file.transferredBytes.toFloat() / file.totalBytes) * 100).toInt().coerceIn(0, 100)
+    } else 0
+
     SparkCard {
         Row(
             modifier = Modifier.padding(14.dp),
@@ -127,19 +162,37 @@ private fun FileProgressRow(file: FileProgressItem) {
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(file.name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(
+                        file.name, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (!file.isComplete) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "$filePercent%",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
                 if (!file.isComplete) {
-                    Spacer(Modifier.height(4.dp))
+                    Spacer(Modifier.height(6.dp))
                     LinearProgressIndicator(
                         progress = { if (file.totalBytes > 0) (file.transferredBytes.toFloat() / file.totalBytes).coerceIn(0f, 1f) else 0f },
                         modifier = Modifier.fillMaxWidth().height(4.dp),
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "${formatBytes(file.transferredBytes)} of ${formatBytes(file.totalBytes)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
             if (file.isComplete) {
                 Icon(Icons.Filled.CheckCircle, contentDescription = "Done", tint = MaterialTheme.colorScheme.primary)
-            } else {
-                Text(formatBytes(file.totalBytes), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }

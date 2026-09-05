@@ -69,6 +69,8 @@ object NotificationHelper {
         val percent = if (progress.overallTotal > 0) {
             ((progress.overallBytes.toDouble() / progress.overallTotal) * 100).roundToInt()
         } else 0
+        val filesDone = progress.files.count { it.isComplete }
+        val filesTotal = progress.files.size
         val title = if (isSending) "Sending files\u2026" else "Receiving files\u2026"
         val speedMb = progress.overallSpeed / (1024 * 1024)
         // NOTE: the literal '%' after $percent must never sit inside a .format() call -
@@ -79,7 +81,18 @@ object NotificationHelper {
         // collector with no try/catch around it. Fix: format the speed value on its own
         // first, then interpolate into the final string with no further .format() pass.
         val speedText = "%.1f".format(speedMb)
-        val text = "$percent% \u2022 $speedText MB/s"
+        // Same rule applies to the file-count/ETA additions below - every numeric piece gets
+        // formatted into its own String first, then only plain string concatenation touches
+        // the final notification text.
+        val text = buildString {
+            append("$percent% \u2022 $speedText MB/s")
+            if (filesTotal > 0) append(" \u2022 $filesDone/$filesTotal files")
+            val etaSecs = com.willyshare.willykez.ui.components.etaSeconds(progress.overallBytes, progress.overallTotal, progress.overallSpeed)
+            if (etaSecs != null) {
+                val etaText = com.willyshare.willykez.ui.components.formatDuration(etaSecs)
+                if (etaText.isNotEmpty()) append(" \u2022 $etaText left")
+            }
+        }
         return NotificationCompat.Builder(context, TRANSFER_CHANNEL_ID)
             .setContentTitle(title)
             .setContentText(text)

@@ -5,11 +5,12 @@ package com.willyshare.willykez.ui.screens
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -35,6 +36,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.google.accompanist.permissions.ExperimentalPermissionsApi
 import com.google.accompanist.permissions.isGranted
@@ -44,8 +46,10 @@ import com.willyshare.willykez.ui.PulseViewModel
 import com.willyshare.willykez.ui.components.ConnectionStatusCard
 import com.willyshare.willykez.ui.components.FlowDirection
 import com.willyshare.willykez.ui.components.InlineActionBanner
+import com.willyshare.willykez.ui.components.PulsingBeacon
 import com.willyshare.willykez.ui.components.SparkCard
 import com.willyshare.willykez.ui.discoveryPermissions
+import com.willyshare.willykez.ui.theme.BeaconColors
 import com.willyshare.willykez.util.BluetoothEnableHelper
 import com.willyshare.willykez.util.WifiEnableHelper
 
@@ -53,8 +57,10 @@ import com.willyshare.willykez.util.WifiEnableHelper
  * Deliberately mirrors Send's structure line for line where the two roles overlap - same
  * discovery-permission gate (Receive needs it too, for BLE advertising/being found), same
  * [ConnectionStatusCard] for the connecting/connected phase, same hand-off to
- * [TransferringScreen] the moment bytes actually start moving. The two screens used to diverge
- * here in ways that turned out to just be bugs, not intentional differences.
+ * [TransferringScreen] the moment bytes actually start moving. The idle state (nobody's
+ * connecting yet) gets its own hero treatment instead - a receiver with nothing happening yet
+ * is a genuinely different moment than one mid-handshake, and deserves to look like one rather
+ * than showing the same small status card in both cases.
  */
 @OptIn(ExperimentalPermissionsApi::class)
 @Composable
@@ -159,18 +165,37 @@ fun ReceiveScreen(
                 }
             }
 
-            item {
-                ConnectionStatusCard(
-                    linkState = linkState,
-                    peerLabel = if (senderConnected) "Nearby device" else "Waiting\u2026",
-                    thisLabel = thisDeviceName,
-                    direction = FlowDirection.FROM_PEER,
-                    caption = when {
-                        senderConnected -> "Connected - waiting for files"
-                        isListening -> "Ready to receive - keep this open"
-                        else -> "Starting\u2026"
-                    },
-                )
+            if (linkState == LinkState.IDLE) {
+                item {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        PulsingBeacon(icon = Icons.Filled.Wifi, color = BeaconColors.thisDevice)
+                        Spacer(Modifier.height(20.dp))
+                        Text(
+                            if (isListening) "Ready to receive" else "Starting\u2026",
+                            style = MaterialTheme.typography.headlineSmall,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Visible as \u201c$thisDeviceName\u201d - keep this open",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
+            } else {
+                item {
+                    ConnectionStatusCard(
+                        linkState = linkState,
+                        peerLabel = if (senderConnected) "Nearby device" else "Waiting\u2026",
+                        thisLabel = thisDeviceName,
+                        direction = FlowDirection.FROM_PEER,
+                        caption = if (senderConnected) "Connected - waiting for files" else "Identifying\u2026",
+                    )
+                }
             }
 
             item {
