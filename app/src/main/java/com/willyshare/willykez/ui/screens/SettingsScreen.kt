@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.DevicesOther
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Palette
@@ -68,7 +69,7 @@ import com.willyshare.willykez.ui.theme.DefaultSeed
 import kotlinx.coroutines.launch
 
 @Composable
-fun SettingsScreen(viewModel: PulseViewModel) {
+fun SettingsScreen(viewModel: PulseViewModel, onTrustedDevices: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val themePrefs = remember { ThemePrefs(context) }
@@ -146,6 +147,12 @@ fun SettingsScreen(viewModel: PulseViewModel) {
                         trailing = {
                             Switch(checked = bleFastDiscovery, onCheckedChange = { viewModel.setBleFastDiscoveryEnabled(it) })
                         },
+                    )
+                    GroupedRow(
+                        title = "Trusted devices",
+                        subtitle = "Manage devices that skip the confirm step",
+                        leadingIcon = Icons.Filled.DevicesOther,
+                        onClick = onTrustedDevices,
                     )
                 }
             }

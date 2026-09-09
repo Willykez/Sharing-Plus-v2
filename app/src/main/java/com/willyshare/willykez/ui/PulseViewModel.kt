@@ -231,6 +231,12 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
      *  after the handshake, before the first byte count arrives). */
     val currentSessionIsPull = MutableStateFlow(false)
 
+    /** True only for the two paths this device itself explicitly initiated
+     *  (startTransferSession/startPullSession) - a passive receive (someone else connected and
+     *  pushed to us) never sets this, since there's nothing on this side to "retry": the other
+     *  device is the one that would need to resend. Backs the Retry button on a failed transfer. */
+    val canRetryCurrentSession = MutableStateFlow(false)
+
     val myQrPayload = MutableStateFlow<String?>(null)
     /** "High-speed Mode" toggle (mirrors Xender's): creates our own 5GHz Wi-Fi Direct
      *  group instead of relying on whatever Wi-Fi network happens to be shared. */
@@ -326,6 +332,13 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             fileReceiver.senderConnected.collect { connected ->
                 if (connected) NotificationHelper.notifyConnectionStatus(appContext, connected = true, deviceName = "Nearby device")
+            }
+        }
+        viewModelScope.launch {
+            // Notification's Cancel action - see TransferCancelBus's doc comment for why this
+            // is a bus rather than a direct reference.
+            com.willyshare.willykez.util.TransferCancelBus.cancelRequested.collect {
+                cancelTransferSession()
             }
         }
         viewModelScope.launch {
@@ -837,7 +850,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startReceiving() {
         SparkTransferService.start(appContext)
-        fileReceiver.start { savedPath, size -> recordReceivedFile(savedPath, size) }
+        fileReceiver.start { originalRelPath, savedPath, size -> recordReceivedFile(originalRelPath, savedPath, size) }
     }
 
     fun stopReceiving() {
@@ -1007,6 +1020,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         currentSessionIsPull.value = true
+        canRetryCurrentSession.value = true
         SparkTransferService.start(appContext)
         acquireTransferWakeLock()
         transferJob = viewModelScope.launch {
@@ -1019,8 +1033,8 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 clearPinPrompt()
                 success = handshakeOk && withContext(Dispatchers.IO) {
-                    fileReceiver.pullFrom(ip, targetPort.value) { savedPath, size ->
-                        recordReceivedFile(savedPath, size)
+                    fileReceiver.pullFrom(ip, targetPort.value) { originalRelPath, savedPath, size ->
+                        recordReceivedFile(originalRelPath, savedPath, size)
                     }
                 }
             } catch (_: kotlinx.coroutines.CancellationException) {
@@ -1036,9 +1050,17 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** Shared by [startReceiving]'s always-on listener and [startPullSession] - records one
-     *  received file into history and notifies, regardless of which path brought it in. */
-    private fun recordReceivedFile(savedPath: String, size: Long) {
+     *  received file into history and notifies, regardless of which path brought it in.
+     *  [originalRelPath] is what the sender called it; when SafFileWriter/uniquePlainFile had
+     *  to rename it to dodge a collision (a file with that name already existed here), the two
+     *  basenames differ - that used to be entirely invisible, the person would just find a
+     *  file named "IMG_2984 (1).jpg" with no indication it wasn't actually named that. */
+    private fun recordReceivedFile(originalRelPath: String, savedPath: String, size: Long) {
         val fileName = displayNameFromSavedPath(savedPath)
+        val originalName = originalRelPath.substringAfterLast('/')
+        if (fileName != originalName) {
+            renamedFileNotice.value = "Saved as \u201c$fileName\u201d (\u201c$originalName\u201d already existed)"
+        }
         viewModelScope.launch {
             dao.insertTransfer(
                 TransferEntity(
@@ -1057,6 +1079,14 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         NotificationHelper.notifyFileReceived(appContext, fileName)
     }
 
+    /** Transient - set when [recordReceivedFile] detects a rename, read once and cleared by
+     *  whichever screen is showing (see Transferring/Receive's LaunchedEffect). Deliberately
+     *  not persisted into Room: the renamed filename itself already lives on permanently in
+     *  history (TransferEntity.fileName), this is only the one-time "heads up, that happened"
+     *  moment, and adding a persisted column would mean another destructive schema migration -
+     *  see PulseDatabase's version-5 comment for why that's not free. */
+    val renamedFileNotice = MutableStateFlow<String?>(null)
+
     fun startTransferSession(onComplete: (Boolean) -> Unit) {
         val ip = targetIp.value
         if (ip == null) {
@@ -1064,6 +1094,7 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         currentSessionIsPull.value = false
+        canRetryCurrentSession.value = true
         SparkTransferService.start(appContext)
         acquireTransferWakeLock()
         transferJob = viewModelScope.launch {
@@ -1136,6 +1167,25 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     ) { files, browseSummary, shared ->
         files.any { it.isSelected } || browseSummary.first > 0 || shared.isNotEmpty()
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+    data class PendingCartSummary(val count: Int, val totalBytes: Long, val previewNames: List<String>, val previewSources: List<Pair<String?, String>>)
+
+    /** What Send shows as "here's what's queued" before a transfer actually starts - a real
+     *  preview instead of the previous silent "pick files below to send" caption with no
+     *  visible list of what was actually selected. previewSources pairs a display-source (for
+     *  a thumbnail, when there is one) with a category, mirroring FileItemEntity.displaySource()
+     *  - browse/share-intent items don't have an extracted thumbnail source, so those entries
+     *  carry a null source and fall back to a plain category icon in the UI. */
+    val pendingCartSummary: StateFlow<PendingCartSummary> = combine(
+        allFiles, browseSelectionSummary, pendingSharedFiles
+    ) { files, browseSummary, shared ->
+        val selected = files.filter { it.isSelected }
+        val count = selected.size + browseSummary.first + shared.size
+        val bytes = selected.sumOf { it.sizeBytes } + browseSummary.second + shared.sumOf { it.sizeBytes }
+        val previewNames = (selected.map { it.name } + shared.map { it.name }).take(6)
+        val previewSources = (selected.map { it.displaySource() to it.category } + shared.map { null to "Documents" }).take(6)
+        PendingCartSummary(count, bytes, previewNames, previewSources)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PendingCartSummary(0, 0, emptyList(), emptyList()))
 
     // ---------- History ----------
 

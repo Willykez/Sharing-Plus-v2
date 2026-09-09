@@ -49,6 +49,13 @@ object RecentDevicesStore {
     fun isTrusted(context: Context, address: String): Boolean =
         load(context).firstOrNull { it.address == address }?.trusted == true
 
+    /** Removes a device from the remembered list entirely - distinct from untrusting it
+     *  (setTrusted(false)), which keeps the entry around as an ordinary recent device. This is
+     *  for actually forgetting it existed. */
+    fun forget(context: Context, address: String) {
+        save(context, load(context).filterNot { it.address == address })
+    }
+
     /** Used on the accepting side of a handshake, which only ever learns the dialer's
      *  self-reported device NAME (Android blocks apps from reading their own device's real
      *  Wi-Fi MAC address since API 23, so there's no stable identifier to send instead).

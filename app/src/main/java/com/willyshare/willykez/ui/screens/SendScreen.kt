@@ -2,7 +2,9 @@
 
 package com.willyshare.willykez.ui.screens
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -54,10 +56,12 @@ import com.willyshare.willykez.ui.PulseViewModel
 import com.willyshare.willykez.ui.TargetSource
 import com.willyshare.willykez.ui.components.GroupedRow
 import com.willyshare.willykez.ui.components.ConnectionStatusCard
+import com.willyshare.willykez.ui.components.FileThumbnail
 import com.willyshare.willykez.ui.components.FlowDirection
 import com.willyshare.willykez.ui.components.InlineActionBanner
 import com.willyshare.willykez.ui.components.SectionLabel
 import com.willyshare.willykez.ui.components.SparkCard
+import com.willyshare.willykez.ui.components.formatBytes
 import com.willyshare.willykez.ui.discoveryPermissions
 import com.willyshare.willykez.util.BluetoothEnableHelper
 import com.willyshare.willykez.util.WifiEnableHelper
@@ -83,6 +87,7 @@ fun SendScreen(
     val targetName by viewModel.targetName.collectAsState()
     val targetSource by viewModel.targetSource.collectAsState()
     val hasPendingCart by viewModel.hasPendingCart.collectAsState()
+    val cartSummary by viewModel.pendingCartSummary.collectAsState()
     val connectTimeout by viewModel.connectTimeoutMessage.collectAsState()
     val bleFastDiscovery by viewModel.bleFastDiscoveryEnabled.collectAsState()
     val thisDeviceName by viewModel.thisDeviceName.collectAsState()
@@ -193,6 +198,49 @@ fun SendScreen(
                             else -> ""
                         },
                     )
+                }
+            }
+
+            // What's actually queued, shown the moment anything is picked - whether that
+            // happens before or after a device is connected. Previously the only feedback was
+            // the connection card's caption text ("Linked - pick files below to send"), with no
+            // visible list of what had actually been selected until the Transferring screen.
+            if (hasPendingCart) {
+                item {
+                    SparkCard {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            Text(
+                                "${cartSummary.count} file${if (cartSummary.count == 1) "" else "s"} ready \u00b7 ${formatBytes(cartSummary.totalBytes)}",
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            if (cartSummary.previewSources.isNotEmpty()) {
+                                Spacer(Modifier.height(12.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    cartSummary.previewSources.forEach { (source, category) ->
+                                        FileThumbnail(
+                                            source = source,
+                                            category = category,
+                                            modifier = Modifier.size(52.dp),
+                                        )
+                                    }
+                                    if (cartSummary.count > cartSummary.previewSources.size) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(52.dp)
+                                                .background(MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.shapes.small),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                "+${cartSummary.count - cartSummary.previewSources.size}",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

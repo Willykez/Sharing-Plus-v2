@@ -25,9 +25,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.RemoveDone
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material.icons.filled.ViewList
 import androidx.compose.material3.Button
@@ -38,6 +40,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -94,6 +97,8 @@ fun SelectFilesScreen(viewModel: PulseViewModel, onBack: () -> Unit, onNext: () 
     var sortOption by remember { mutableStateOf(SortOption.NEWEST) }
     var viewMode by remember { mutableStateOf(ViewMode.GRID) }
     var showSortMenu by remember { mutableStateOf(false) }
+    var showSearch by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
 
     val permState = rememberMultiplePermissionsState(mediaPermissions)
     LaunchedEffect(permState.allPermissionsGranted) {
@@ -101,7 +106,9 @@ fun SelectFilesScreen(viewModel: PulseViewModel, onBack: () -> Unit, onNext: () 
     }
     LaunchedEffect(Unit) { if (!permState.allPermissionsGranted) permState.launchMultiplePermissionRequest() }
 
-    val itemsInTab = allFiles.filter { it.category.equals(selectedTab, ignoreCase = true) }.sortedFor(sortOption)
+    val itemsInTab = allFiles.filter { it.category.equals(selectedTab, ignoreCase = true) }
+        .filter { searchQuery.isBlank() || it.name.contains(searchQuery, ignoreCase = true) }
+        .sortedFor(sortOption)
     val allSelectedInTab = itemsInTab.isNotEmpty() && itemsInTab.all { it.isSelected }
     val selectedCount = allFiles.count { it.isSelected }
     val selectedBytes = allFiles.filter { it.isSelected }.sumOf { it.sizeBytes }
@@ -111,6 +118,12 @@ fun SelectFilesScreen(viewModel: PulseViewModel, onBack: () -> Unit, onNext: () 
             title = { Text("Select files") },
             navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") } },
             actions = {
+                IconButton(onClick = {
+                    showSearch = !showSearch
+                    if (!showSearch) searchQuery = ""
+                }) {
+                    Icon(if (showSearch) Icons.Filled.Close else Icons.Filled.Search, contentDescription = "Search")
+                }
                 IconButton(
                     onClick = { viewModel.setCategorySelection(selectedTab, !allSelectedInTab) },
                     enabled = itemsInTab.isNotEmpty(),
@@ -144,6 +157,24 @@ fun SelectFilesScreen(viewModel: PulseViewModel, onBack: () -> Unit, onNext: () 
                 }
             },
         )
+
+        if (showSearch) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("Search $selectedTab") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                trailingIcon = if (searchQuery.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(Icons.Filled.Close, contentDescription = "Clear")
+                        }
+                    }
+                } else null,
+            )
+        }
 
         Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),

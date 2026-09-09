@@ -290,7 +290,7 @@ class FileReceiveServer(
         }
     }
 
-    fun start(onFileReceived: (String, Long) -> Unit) {
+    fun start(onFileReceived: (String, String, Long) -> Unit) {
         if (running) return
         running = true
         aggregator.reset()
@@ -374,7 +374,7 @@ class FileReceiveServer(
      * the roles on the wire (who reads vs writes) are unchanged from a normal push; only who
      * dialed the connection is reversed, via the leading mode byte.
      */
-    suspend fun pullFrom(hostIp: String, port: Int, onFileReceived: (String, Long) -> Unit): Boolean =
+    suspend fun pullFrom(hostIp: String, port: Int, onFileReceived: (String, String, Long) -> Unit): Boolean =
         kotlinx.coroutines.withContext(Dispatchers.IO) {
             aggregator.reset()
             _senderConnected.value = true
@@ -405,7 +405,7 @@ class FileReceiveServer(
     /** Shared by both the server-accept (MODE_PUSH) path and the client-initiated [pullFrom]
      *  path - reads the standard totalCount/fileCount/file-data stream and writes it to
      *  whatever [targetProvider] currently points at. Caller owns the channel's lifecycle. */
-    private fun receiveFilesInto(channel: SocketChannel, din: DataInputStream, onFileReceived: (String, Long) -> Unit) {
+    private fun receiveFilesInto(channel: SocketChannel, din: DataInputStream, onFileReceived: (String, String, Long) -> Unit) {
         val totalCount = din.readInt()
         aggregator.initExpectedTotal(totalCount)
         val fileCount = din.readInt()
@@ -447,7 +447,7 @@ class FileReceiveServer(
                 throw java.io.IOException("Connection dropped while receiving \"$relPath\" ($size bytes expected)")
             }
             aggregator.update(FileProgressItem(key, relPath, size, size, 0.0, isComplete = true), force = true)
-            onFileReceived(savedPath, size)
+            onFileReceived(relPath, savedPath, size)
         }
     }
 

@@ -105,6 +105,11 @@ fun ReceiveScreen(
     LaunchedEffect(linkState) {
         if (linkState == LinkState.TRANSFERRING) {
             viewModel.currentSessionIsPull.value = true
+            // A passive receive (someone else connected and pushed to us) has nothing on this
+            // side to retry - the sender is the one who'd need to resend - so make sure a
+            // stale "true" from an earlier explicit send/pull on this device doesn't leak into
+            // showing a Retry button here that would just silently do nothing.
+            viewModel.canRetryCurrentSession.value = false
             onTransferring()
         }
     }

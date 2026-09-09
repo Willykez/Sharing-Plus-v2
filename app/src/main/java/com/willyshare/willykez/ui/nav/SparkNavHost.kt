@@ -34,6 +34,7 @@ import com.willyshare.willykez.ui.screens.SelectFilesScreen
 import com.willyshare.willykez.ui.screens.SendScreen
 import com.willyshare.willykez.ui.screens.SettingsScreen
 import com.willyshare.willykez.ui.screens.TransferringScreen
+import com.willyshare.willykez.ui.screens.TrustedDevicesScreen
 
 @Composable
 fun SparkApp(viewModel: PulseViewModel) {
@@ -146,7 +147,15 @@ fun SparkApp(viewModel: PulseViewModel) {
                         )
                     }
                     composable(Routes.HISTORY) { HistoryScreen(viewModel = viewModel) }
-                    composable(Routes.SETTINGS) { SettingsScreen(viewModel = viewModel) }
+                    composable(Routes.SETTINGS) {
+                        SettingsScreen(
+                            viewModel = viewModel,
+                            onTrustedDevices = { navController.navigate(Routes.TRUSTED_DEVICES) },
+                        )
+                    }
+                    composable(Routes.TRUSTED_DEVICES) {
+                        TrustedDevicesScreen(onBack = { navController.popBackStack() })
+                    }
                 }
             }
         }

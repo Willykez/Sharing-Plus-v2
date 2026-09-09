@@ -1,5 +1,7 @@
 package com.willyshare.willykez.ui.screens
 
+import android.media.AudioManager
+import android.media.ToneGenerator
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -15,29 +17,33 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.willyshare.willykez.net.FileProgressItem
 import com.willyshare.willykez.ui.LinkState
 import com.willyshare.willykez.ui.PulseViewModel
 import com.willyshare.willykez.ui.components.FlowDirection
+import com.willyshare.willykez.ui.components.InlineActionBanner
 import com.willyshare.willykez.ui.components.SignalLinkWithLabels
 import com.willyshare.willykez.ui.components.SparkCard
 import com.willyshare.willykez.ui.components.etaSeconds
 import com.willyshare.willykez.ui.components.formatBytes
 import com.willyshare.willykez.ui.components.formatDuration
 import com.willyshare.willykez.ui.components.formatSpeed
+import kotlinx.coroutines.delay
 
 @Composable
 fun TransferringScreen(viewModel: PulseViewModel, onDone: () -> Unit) {
@@ -51,12 +57,16 @@ fun TransferringScreen(viewModel: PulseViewModel, onDone: () -> Unit) {
     // legitimately still read zero for a moment right after the handshake completes, before the
     // first byte count arrives, which made the old heuristic momentarily pick the wrong one.
     val isPull by viewModel.currentSessionIsPull.collectAsState()
+    val canRetry by viewModel.canRetryCurrentSession.collectAsState()
+    val renamedNotice by viewModel.renamedFileNotice.collectAsState()
+    val haptic = LocalHapticFeedback.current
 
     val progress = if (isPull) receiveProgress else sendProgress
     val direction = if (isPull) FlowDirection.FROM_PEER else FlowDirection.TO_PEER
     val done = progress.isComplete && progress.error == null
-    val failed = progress.error != null
-    val active = !done && !failed
+    val cancelled = progress.error == "Cancelled"
+    val failed = progress.error != null && !cancelled
+    val active = !done && progress.error == null
     val filesDone = progress.files.count { it.isComplete }
     val filesTotal = progress.files.size
     val eta = etaSeconds(progress.overallBytes, progress.overallTotal, progress.overallSpeed)
@@ -64,11 +74,31 @@ fun TransferringScreen(viewModel: PulseViewModel, onDone: () -> Unit) {
         ((progress.overallBytes.toFloat() / progress.overallTotal) * 100).toInt().coerceIn(0, 100)
     } else 0
 
+    // A tap-free confirmation the transfer actually finished - useful precisely when someone
+    // isn't staring at the screen (phone face-down, backgrounded a moment, half paying
+    // attention), which for a receive is a genuinely common way people use this screen.
+    LaunchedEffect(done) {
+        if (done) {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            playCompletionTone()
+        }
+    }
+
+    // Transient - shown once, then cleared, rather than persisted, per renamedFileNotice's own
+    // doc comment. Auto-dismisses on its own after a few seconds like a snackbar would, since
+    // nothing else on this screen is currently responsible for clearing it.
+    renamedNotice?.let { notice ->
+        LaunchedEffect(notice) {
+            delay(6000)
+            viewModel.renamedFileNotice.value = null
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize().padding(20.dp)) {
         Text(
             when {
                 done -> "Done"
-                progress.error == "Cancelled" -> "Cancelled"
+                cancelled -> "Cancelled"
                 failed -> "Transfer failed"
                 progress.isConnecting -> "Connecting\u2026"
                 else -> if (isPull) "Receiving" else "Sending"
@@ -96,15 +126,25 @@ fun TransferringScreen(viewModel: PulseViewModel, onDone: () -> Unit) {
         }
         Spacer(Modifier.height(20.dp))
 
+        renamedNotice?.let { notice ->
+            InlineActionBanner(
+                message = notice,
+                actionLabel = "Dismiss",
+                onAction = { viewModel.renamedFileNotice.value = null },
+                modifier = Modifier.padding(bottom = 12.dp),
+            )
+        }
+
         SparkCard {
             Column(modifier = Modifier.padding(20.dp)) {
                 SignalLinkWithLabels(
-                    state = if (done || failed) LinkState.CONNECTED else LinkState.TRANSFERRING,
+                    state = if (done || failed || cancelled) LinkState.CONNECTED else LinkState.TRANSFERRING,
                     peerLabel = targetName ?: "Nearby device",
                     thisLabel = thisDeviceName,
                     direction = direction,
                     caption = when {
                         failed -> progress.error
+                        cancelled -> "Cancelled"
                         done -> "Transfer complete"
                         progress.overallTotal > 0 -> buildString {
                             append(formatSpeed(progress.overallSpeed))
@@ -144,8 +184,34 @@ fun TransferringScreen(viewModel: PulseViewModel, onDone: () -> Unit) {
                 onClick = { viewModel.cancelTransferSession() },
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("Cancel") }
+            (failed || cancelled) && canRetry -> Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                OutlinedButton(onClick = onDone, modifier = Modifier.weight(1f)) { Text("Done") }
+                Button(
+                    onClick = {
+                        if (isPull) viewModel.startPullSession { } else viewModel.startTransferSession { }
+                    },
+                    modifier = Modifier.weight(1f),
+                ) { Text("Retry") }
+            }
             else -> Button(onClick = onDone, modifier = Modifier.fillMaxWidth()) { Text("Done") }
         }
+    }
+}
+
+/** A short "positive acknowledgement" system tone rather than a bundled sound asset - no new
+ *  resource to ship, and it naturally respects the device's notification volume/silent mode
+ *  since it plays on STREAM_NOTIFICATION. */
+private fun playCompletionTone() {
+    try {
+        val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 80)
+        tg.startTone(ToneGenerator.TONE_PROP_ACK, 150)
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            try { tg.release() } catch (_: Exception) {}
+        }, 300)
+    } catch (_: Exception) {
     }
 }
 

@@ -19,6 +19,7 @@ object Routes {
     const val TRANSFERRING = "transferring"
     const val HISTORY = "history"
     const val SETTINGS = "settings"
+    const val TRUSTED_DEVICES = "trusted_devices"
 }
 
 data class TabSpec(val route: String, val label: String, val icon: ImageVector)

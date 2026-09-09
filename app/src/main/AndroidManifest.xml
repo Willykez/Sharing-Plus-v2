@@ -111,6 +111,13 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- Targeted explicitly by ComponentName from the progress notification's Cancel
+             action PendingIntent - not exported, and deliberately has no intent-filter, so
+             nothing outside this app can trigger it. -->
+        <receiver
+            android:name=".util.TransferCancelReceiver"
+            android:exported="false" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
