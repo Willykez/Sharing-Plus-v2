@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The app's own SignalLink glyph: two device dots joined by a line, asymmetric on purpose -
-     the larger dot near the teal corner is "this device", the smaller one near the amber
-     corner is "the peer", exactly matching the size/color convention SignalLink uses in-app.
-     Kept well inside the 66x66 safe zone (18-90 on a 108x108 canvas) since adaptive icons get
-     masked to a circle/squircle per-OEM and anything outside that zone can get clipped. -->
+<!-- The app's own beacon mark: two asymmetric nodes (this device, larger / the peer,
+     smaller) joined by a line, with a ring around the peer node standing in for a pulse
+     just having arrived - the same visual grammar as SignalLink/PulsingBeacon in-app, not
+     a symbol borrowed from anywhere else. Kept within the 66x66 safe zone (18-90 on a
+     108x108 canvas) since adaptive icons get masked to a circle/squircle per launcher. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
@@ -12,13 +12,18 @@
     <path
         android:fillColor="#00000000"
         android:strokeColor="#FFFFFF"
-        android:strokeWidth="6"
+        android:strokeWidth="5.4"
         android:strokeLineCap="round"
-        android:pathData="M32,76 L76,32" />
+        android:pathData="M35.64,67.22 L72.36,40.78" />
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M23,76 a9,9 0 1,0 18,0 a9,9 0 1,0 -18,0 Z" />
+        android:pathData="M25.38,67.22 a10.26,10.26 0 1,0 20.52,0 a10.26,10.26 0 1,0 -20.52,0 Z" />
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M69.5,32 a6.5,6.5 0 1,0 13,0 a6.5,6.5 0 1,0 -13,0 Z" />
+        android:pathData="M65.34,40.78 a7.02,7.02 0 1,0 14.04,0 a7.02,7.02 0 1,0 -14.04,0 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.16"
+        android:pathData="M60.48,40.78 a11.88,11.88 0 1,0 23.76,0 a11.88,11.88 0 1,0 -23.76,0 Z" />
 </vector>

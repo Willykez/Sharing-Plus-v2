@@ -1,3 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Same beacon mark as the launcher icon, simplified to just the two nodes + line - the
+     pulse ring visually merges into a blob at true 24dp status-bar scale, so it's dropped
+     here rather than kept as detail that doesn't survive the size it actually renders at.
+     Replaces a leftover lightning-bolt "spark" glyph from an earlier name for the app. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
@@ -5,6 +10,15 @@
     android:viewportHeight="24"
     android:tint="#FFFFFF">
     <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:pathData="M7.5,16 L17,7.5" />
+    <path
         android:fillColor="#FF000000"
-        android:pathData="M13,2L4.09,12.71A1,1 0,0 0,4.87 14.4L10.5,14.9L9,21.5C8.85,22.16 9.66,22.61 10.15,22.13L20,12.29A1,1 0,0 0,19.29 10.6L13.34,10.06L15.08,3.3C15.24,2.63 14.42,2.16 13.94,2.6Z" />
+        android:pathData="M4.5,16 a3,3 0 1,0 6,0 a3,3 0 1,0 -6,0 Z" />
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M14.8,7.5 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0 Z" />
 </vector>

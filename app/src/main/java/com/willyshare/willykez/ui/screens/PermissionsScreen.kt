@@ -11,6 +11,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.QrCodeScanner
@@ -55,11 +56,17 @@ fun PermissionsScreen(onDone: () -> Unit) {
     val permState = rememberMultiplePermissionsState(allRuntimePermissions)
     var hasAskedOnce by remember { mutableStateOf(false) }
     var filesAccessGranted by remember { mutableStateOf(hasAllFilesAccess()) }
+    var locationEnabled by remember { mutableStateOf(com.willyshare.willykez.util.LocationEnableHelper.isLocationEnabled(context)) }
+    val locationRelevant = com.willyshare.willykez.util.LocationEnableHelper.isRelevant()
 
     // Re-check "All files access" whenever this screen comes back into composition after the
     // person returns from the Settings screen it sends them to - there's no callback for that
-    // special permission the way there is for a normal runtime dialog.
-    LaunchedEffect(Unit) { filesAccessGranted = hasAllFilesAccess() }
+    // special permission the way there is for a normal runtime dialog. Location Services is the
+    // same story: a system toggle, not a dialog, so the same re-check-on-return pattern applies.
+    LaunchedEffect(Unit) {
+        filesAccessGranted = hasAllFilesAccess()
+        locationEnabled = com.willyshare.willykez.util.LocationEnableHelper.isLocationEnabled(context)
+    }
 
     Column(
         modifier = Modifier.fillMaxSize().padding(24.dp),
@@ -122,6 +129,24 @@ fun PermissionsScreen(onDone: () -> Unit) {
                 showChevron = !filesAccessGranted,
                 trailing = { if (filesAccessGranted) GrantedCheck() },
             )
+        }
+
+        if (locationRelevant) {
+            Spacer(Modifier.height(12.dp))
+            val onLocationClick: (() -> Unit)? = if (locationEnabled) {
+                null
+            } else {
+                { context.startActivity(com.willyshare.willykez.util.LocationEnableHelper.requestEnable()) }
+            }
+            SparkCard(onClick = onLocationClick) {
+                GroupedRow(
+                    title = "Location Services",
+                    subtitle = "Android requires this on (not app-level, the system toggle) for finding nearby devices on this OS version",
+                    leadingIcon = Icons.Filled.LocationOn,
+                    showChevron = !locationEnabled,
+                    trailing = { if (locationEnabled) GrantedCheck() },
+                )
+            }
         }
 
         Spacer(Modifier.height(28.dp))

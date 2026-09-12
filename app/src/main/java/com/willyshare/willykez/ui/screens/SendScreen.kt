@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
+import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -64,6 +65,7 @@ import com.willyshare.willykez.ui.components.SparkCard
 import com.willyshare.willykez.ui.components.formatBytes
 import com.willyshare.willykez.ui.discoveryPermissions
 import com.willyshare.willykez.util.BluetoothEnableHelper
+import com.willyshare.willykez.util.LocationEnableHelper
 import com.willyshare.willykez.util.WifiEnableHelper
 import kotlinx.coroutines.launch
 
@@ -180,6 +182,17 @@ fun SendScreen(
                         actionLabel = "Enable",
                         onAction = { context.startActivity(WifiEnableHelper.requestEnable(context)) },
                         icon = Icons.Filled.Wifi,
+                    )
+                }
+            }
+
+            if (LocationEnableHelper.isRelevant() && !LocationEnableHelper.isLocationEnabled(context)) {
+                item {
+                    InlineActionBanner(
+                        message = "Location is off - Android requires it to be on for finding nearby devices on this OS version",
+                        actionLabel = "Enable",
+                        onAction = { context.startActivity(LocationEnableHelper.requestEnable()) },
+                        icon = Icons.Filled.LocationOn,
                     )
                 }
             }

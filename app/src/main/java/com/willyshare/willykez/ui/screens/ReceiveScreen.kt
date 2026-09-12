@@ -19,6 +19,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
@@ -51,6 +52,7 @@ import com.willyshare.willykez.ui.components.SparkCard
 import com.willyshare.willykez.ui.discoveryPermissions
 import com.willyshare.willykez.ui.theme.BeaconColors
 import com.willyshare.willykez.util.BluetoothEnableHelper
+import com.willyshare.willykez.util.LocationEnableHelper
 import com.willyshare.willykez.util.WifiEnableHelper
 
 /**
@@ -156,6 +158,16 @@ fun ReceiveScreen(
                         actionLabel = "Enable",
                         onAction = { context.startActivity(WifiEnableHelper.requestEnable(context)) },
                         icon = Icons.Filled.Wifi,
+                    )
+                }
+            }
+            if (LocationEnableHelper.isRelevant() && !LocationEnableHelper.isLocationEnabled(context)) {
+                item {
+                    InlineActionBanner(
+                        message = "Location is off - Android requires it to be on for others to find you on this OS version",
+                        actionLabel = "Enable",
+                        onAction = { context.startActivity(LocationEnableHelper.requestEnable()) },
+                        icon = Icons.Filled.LocationOn,
                     )
                 }
             }
