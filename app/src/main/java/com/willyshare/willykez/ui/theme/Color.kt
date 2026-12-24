@@ -4,35 +4,33 @@ import androidx.compose.ui.graphics.Color
 import com.willyshare.willykez.data.ColorSource
 
 /**
- * Sharing Plus's identity is two devices meeting, not a single brand hue - every screen that
- * shows a live link (Dashboard, Send, Receive, Transferring, the PIN overlay) renders "this
- * device" and "the peer" in two distinct, fixed accents that hold regardless of the active
- * Material palette. They deliberately don't move with theming - a stable visual grammar for
- * "which side is which" matters more here than palette purity.
+ * Dual-beacon semantic palette: "this device" is always Electric Teal,
+ * "the peer" is Solar Amber, verification is Signal Indigo, and error is Coral.
  */
 object BeaconColors {
-    val thisDevice = Color(0xFF1BA6A6) // beacon teal
-    val thisDeviceDim = Color(0xFF0E5C5C)
-    val peerDevice = Color(0xFFE8A63C) // beacon amber
-    val peerDeviceDim = Color(0xFF7A5A1E)
-    val linkIdle = Color(0xFF5B6472) // slate - unlinked/searching
+    val thisDevice = Color(0xFF00BFA6)
+    val thisDeviceDim = Color(0xFF0C5C52)
+    val peerDevice = Color(0xFFFF9F43)
+    val peerDeviceDim = Color(0xFF7A4F1C)
+    val verify = Color(0xFF6C8CFF)
+    val danger = Color(0xFFFF5C5C)
+    val success = Color(0xFF22C55E)
+    val linkIdle = Color(0xFF64748B)
 }
 
-/** Default seed when no Material You / curated / custom source is active. */
-val DefaultSeed = Color(0xFF1BA6A6)
+/** Default seed when using the signature Relay theme. */
+val DefaultSeed = Color(0xFF00BFA6)
 
-/** Seed hex for each [ColorSource] curated entry - fed straight to material-kolor. */
 val CuratedSeeds: Map<ColorSource, Color> = mapOf(
-    ColorSource.CURATED_EMBER to Color(0xFFD9622B),
-    ColorSource.CURATED_GROVE to Color(0xFF3F7D4F),
-    ColorSource.CURATED_HONEY to Color(0xFFE8A63C),
-    ColorSource.CURATED_OCEAN to Color(0xFF1F7A8C),
-    ColorSource.CURATED_IRIS to Color(0xFF6C5CE7),
-    ColorSource.CURATED_DUSK to Color(0xFF5B4B8A),
-    ColorSource.CURATED_BERRY to Color(0xFFB23A6B),
+    ColorSource.CURATED_EMBER to Color(0xFFFF6B35),
+    ColorSource.CURATED_GROVE to Color(0xFF2E9E6B),
+    ColorSource.CURATED_HONEY to Color(0xFFF5A623),
+    ColorSource.CURATED_OCEAN to Color(0xFF0EA5E9),
+    ColorSource.CURATED_IRIS to Color(0xFF7C6CFF),
+    ColorSource.CURATED_DUSK to Color(0xFF6B5B95),
+    ColorSource.CURATED_BERRY to Color(0xFFD9468F),
 )
 
-/** Display name shown in the Appearance sheet for each curated palette. */
 val CuratedNames: Map<ColorSource, String> = mapOf(
     ColorSource.CURATED_EMBER to "Ember",
     ColorSource.CURATED_GROVE to "Grove",
@@ -42,3 +40,16 @@ val CuratedNames: Map<ColorSource, String> = mapOf(
     ColorSource.CURATED_DUSK to "Dusk",
     ColorSource.CURATED_BERRY to "Berry",
 )
+
+// Tuned obsidian-slate dark base and crisp porcelain light base
+val DarkCanvas = Color(0xFF0B1117)
+val DarkSurfaceLow = Color(0xFF101822)
+val DarkSurface = Color(0xFF141E2A)
+val DarkSurfaceHigh = Color(0xFF1B2736)
+val DarkSurfaceHighest = Color(0xFF233245)
+
+val LightCanvas = Color(0xFFF4F7FA)
+val LightSurfaceLow = Color(0xFFFFFFFF)
+val LightSurface = Color(0xFFF8FAFC)
+val LightSurfaceHigh = Color(0xFFEEF2F6)
+val LightSurfaceHighest = Color(0xFFE3E9F0)

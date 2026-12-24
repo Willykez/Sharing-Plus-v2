@@ -9,42 +9,63 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material.icons.filled.WifiOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.accompanist.permissions.ExperimentalPermissionsApi
 import com.google.accompanist.permissions.isGranted
 import com.google.accompanist.permissions.rememberMultiplePermissionsState
@@ -52,144 +73,270 @@ import com.google.accompanist.permissions.rememberPermissionState
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.NotFoundException
 import com.google.zxing.PlanarYUVLuminanceSource
-import com.google.zxing.qrcode.QRCodeReader
 import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.qrcode.QRCodeReader
 import com.willyshare.willykez.net.QrPairing
 import com.willyshare.willykez.ui.PulseViewModel
+import com.willyshare.willykez.ui.PulseViewModel.QrGroupState
 import com.willyshare.willykez.ui.cameraPermission
+import com.willyshare.willykez.ui.components.StatusPill
 import com.willyshare.willykez.ui.discoveryPermissions
-import com.willyshare.willykez.ui.theme.ReadoutStyle
+import com.willyshare.willykez.ui.theme.BeaconColors
 import com.willyshare.willykez.ui.theme.SparkShapes
-import kotlinx.coroutines.launch
+import com.willyshare.willykez.util.WifiEnableHelper
 import java.util.concurrent.Executors
 
 @OptIn(ExperimentalPermissionsApi::class)
 @Composable
 fun MyQrBottomSheet(viewModel: PulseViewModel, onDismiss: () -> Unit) {
+    val context = LocalContext.current
     val payload by viewModel.myQrPayload.collectAsState()
+    val qrState by viewModel.qrGroupState.collectAsState()
+    val thisDeviceName by viewModel.thisDeviceName.collectAsState()
     val highSpeedMode by viewModel.highSpeedMode.collectAsState()
-    val fastConnectStatus by viewModel.fastConnectStatus.collectAsState()
     val isFastConnectSupported = viewModel.isFastConnectSupported
 
-    // Wi-Fi Direct group creation (what actually backs this QR code) needs the same
-    // permissions Send's discovery does. PulseViewModel builds the very first QR at ViewModel
-    // init, well before the person has ever seen a permission prompt - so that first attempt
-    // reliably fails permission-less and the failure just sits there, since nothing else was
-    // re-triggering it. Requesting here and refreshing once granted actually retries it with
-    // permission this time, instead of leaving that stale first failure on screen forever.
     val permState = rememberMultiplePermissionsState(discoveryPermissions)
-    androidx.compose.runtime.LaunchedEffect(permState.allPermissionsGranted) {
-        if (permState.allPermissionsGranted) viewModel.refreshMyQrPayload()
+    LaunchedEffect(permState.allPermissionsGranted) {
+        viewModel.refreshMyQrPayload()
     }
-    androidx.compose.runtime.LaunchedEffect(Unit) {
+    LaunchedEffect(Unit) {
         if (!permState.allPermissionsGranted) permState.launchMultiplePermissionRequest()
     }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(24.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text("Scan to receive", style = MaterialTheme.typography.headlineSmall)
-            Text(
-                "Have them open Sharing Plus and scan this",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            androidx.compose.foundation.layout.Spacer(Modifier.height(20.dp))
-
-            Box(
-                modifier = Modifier
-                    .size(240.dp)
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh, SparkShapes.large),
-                contentAlignment = Alignment.Center,
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                val code = payload
-                if (code != null) {
-                    val bitmap = remember(code) { QrPairing.generateQrBitmap(code, 512) }
-                    Image(
-                        bitmap = remember(bitmap) { bitmap.asImageBitmap() },
-                        contentDescription = "QR code",
-                        modifier = Modifier.size(200.dp),
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Direct Pairing Code", style = MaterialTheme.typography.headlineSmall)
+                    Text(
+                        thisDeviceName,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                } else {
-                    CircularProgressIndicator()
+                }
+                IconButton(
+                    onClick = { viewModel.refreshMyQrPayload() },
+                    modifier = Modifier.testTag("qr_retry_icon_button"),
+                ) {
+                    Icon(Icons.Filled.Refresh, contentDescription = "Retry pairing group setup")
                 }
             }
 
-            androidx.compose.foundation.layout.Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(14.dp))
+
+            // Color-coded status pill matching actual group state
+            when (val st = qrState) {
+                is QrGroupState.Idle, QrGroupState.Creating -> {
+                    StatusPill(
+                        label = "Setting up direct link…",
+                        color = BeaconColors.verify,
+                        showDot = true,
+                    )
+                }
+                is QrGroupState.Ready -> {
+                    StatusPill(
+                        label = st.label,
+                        color = if (st.is5Ghz) BeaconColors.peerDevice else BeaconColors.success,
+                        icon = if (st.is5Ghz) Icons.Filled.Bolt else null,
+                        showDot = !st.is5Ghz,
+                    )
+                }
+                is QrGroupState.Fallback -> {
+                    StatusPill(
+                        label = st.message,
+                        color = BeaconColors.peerDevice,
+                        icon = Icons.Filled.WarningAmber,
+                    )
+                }
+                is QrGroupState.Failed -> {
+                    StatusPill(
+                        label = st.message,
+                        color = BeaconColors.danger,
+                        icon = if (st.needsWifi) Icons.Filled.WifiOff else Icons.Filled.ErrorOutline,
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+
+            // Always render QR on a crisp white card for reliable camera scanning in dark mode
+            Surface(
+                modifier = Modifier.size(248.dp),
+                shape = RoundedCornerShape(24.dp),
+                color = Color.White,
+                tonalElevation = 0.dp,
+            ) {
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(16.dp)) {
+                    val code = payload
+                    when {
+                        code != null -> {
+                            val bitmap = remember(code) { QrPairing.generateQrBitmap(code, 512) }
+                            Image(
+                                bitmap = remember(bitmap) { bitmap.asImageBitmap() },
+                                contentDescription = "QR pairing code",
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                        qrState is QrGroupState.Failed -> {
+                            val failed = qrState as QrGroupState.Failed
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (failed.needsWifi) Icons.Filled.WifiOff else Icons.Filled.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = BeaconColors.danger,
+                                    modifier = Modifier.size(36.dp),
+                                )
+                                Text(
+                                    text = failed.message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFF1F2937),
+                                    textAlign = TextAlign.Center,
+                                )
+                                if (failed.needsWifi) {
+                                    Button(
+                                        onClick = { context.startActivity(WifiEnableHelper.requestEnable(context)) },
+                                        colors = ButtonDefaults.buttonColors(containerColor = BeaconColors.thisDevice),
+                                        modifier = Modifier.testTag("qr_enable_wifi_button"),
+                                    ) {
+                                        Text("Enable Wi-Fi")
+                                    }
+                                } else {
+                                    FilledTonalButton(
+                                        onClick = {
+                                            if (failed.needsPermission && !permState.allPermissionsGranted) {
+                                                permState.launchMultiplePermissionRequest()
+                                            } else {
+                                                viewModel.refreshMyQrPayload()
+                                            }
+                                        },
+                                        modifier = Modifier.testTag("qr_retry_setup_button"),
+                                    ) {
+                                        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(if (failed.needsPermission) "Grant access" else "Retry")
+                                    }
+                                }
+                            }
+                        }
+                        else -> {
+                            CircularProgressIndicator(color = BeaconColors.thisDevice)
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(14.dp))
+            Text(
+                "Have the other device scan this code with Sharing Plus to connect directly at full Wi-Fi speed.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
 
             if (isFastConnectSupported) {
-                androidx.compose.foundation.layout.Row(
+                Spacer(Modifier.height(14.dp))
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    androidx.compose.foundation.layout.Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(Icons.Filled.Bolt, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Text("High-speed mode", style = MaterialTheme.typography.bodyMedium)
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Filled.Bolt, contentDescription = null, tint = BeaconColors.peerDevice)
+                            Column {
+                                Text("5 GHz Fast Band", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "Auto-falls back to 2.4 GHz when unsupported",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = highSpeedMode,
+                            onCheckedChange = { viewModel.setHighSpeedMode(it) },
+                            modifier = Modifier.testTag("qr_highspeed_switch"),
+                        )
                     }
-                    Switch(checked = highSpeedMode, onCheckedChange = { viewModel.setHighSpeedMode(it) })
                 }
             }
-            when {
-                !permState.allPermissionsGranted -> Text(
-                    "Nearby-device permission is needed for fast pairing - the plain QR code above still works without it.",
+
+            if (!permState.allPermissionsGranted) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Nearby-device permission is needed for Wi-Fi Direct pairing — same-Wi-Fi fallback still works without it.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    textAlign = TextAlign.Center,
                 )
-                else -> fastConnectStatus?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
             }
+            Spacer(Modifier.height(20.dp))
         }
     }
 }
 
-/** Presented as a centered dialog rather than a bottom sheet - unlike [MyQrBottomSheet] (a
- *  passive code to glance at, which suits a sheet), this screen is an active camera viewfinder
- *  the person is actively pointing and watching, so a focused floating dialog with a clear
- *  close affordance reads better than something anchored to the bottom edge. */
 @OptIn(ExperimentalPermissionsApi::class)
 @Composable
 fun ScanQrDialog(viewModel: PulseViewModel, onDismiss: () -> Unit, onScanned: () -> Unit) {
     val cameraPerm = rememberPermissionState(cameraPermission.first())
     var error by remember { mutableStateOf<String?>(null) }
 
-    androidx.compose.ui.window.Dialog(
+    Dialog(
         onDismissRequest = onDismiss,
-        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        androidx.compose.material3.Surface(
+        Surface(
             modifier = Modifier.fillMaxWidth(0.94f).padding(vertical = 40.dp),
             shape = SparkShapes.extraLarge,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             tonalElevation = 6.dp,
         ) {
-            Column(modifier = Modifier.fillMaxWidth().padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Scan their code", style = MaterialTheme.typography.headlineSmall)
-                    androidx.compose.material3.IconButton(onClick = onDismiss) {
+                    Text("Scan pairing code", style = MaterialTheme.typography.headlineSmall)
+                    IconButton(onClick = onDismiss, modifier = Modifier.testTag("qr_scan_close_button")) {
                         Icon(Icons.Filled.Close, contentDescription = "Close")
                     }
                 }
-                androidx.compose.foundation.layout.Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(12.dp))
 
                 if (!cameraPerm.status.isGranted) {
                     Text(
-                        "Camera access is needed to scan",
+                        "Camera access is needed to scan the receiver's QR code.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
                         modifier = Modifier.padding(vertical = 24.dp),
                     )
-                    androidx.compose.material3.Button(onClick = { cameraPerm.launchPermissionRequest() }) {
+                    Button(
+                        onClick = { cameraPerm.launchPermissionRequest() },
+                        modifier = Modifier.testTag("qr_allow_camera_button"),
+                    ) {
                         Text("Allow camera")
                     }
                 } else {
@@ -198,46 +345,60 @@ fun ScanQrDialog(viewModel: PulseViewModel, onDismiss: () -> Unit, onScanned: ()
                             .fillMaxWidth()
                             .aspectRatio(1f)
                             .clip(SparkShapes.large)
-                            .background(MaterialTheme.colorScheme.surfaceContainerHighest, SparkShapes.large),
+                            .background(Color.Black, SparkShapes.large),
                     ) {
                         QrScannerView(
                             onDecoded = { raw ->
                                 if (viewModel.applyScannedPayload(raw)) {
                                     onScanned()
                                 } else {
-                                    error = "That code isn't a Sharing Plus code"
+                                    error = "That code isn't a Sharing Plus pairing code"
                                 }
                             },
                         )
+                        ViewfinderOverlay(modifier = Modifier.fillMaxSize())
                     }
                     error?.let {
-                        androidx.compose.foundation.layout.Spacer(Modifier.height(8.dp))
-                        Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                        Spacer(Modifier.height(10.dp))
+                        Text(it, color = BeaconColors.danger, style = MaterialTheme.typography.bodySmall)
                     }
                 }
-                androidx.compose.foundation.layout.Spacer(Modifier.height(4.dp))
             }
         }
     }
 }
 
-/** CameraX preview + an ImageAnalysis pass that decodes each luminance frame with zxing's
- *  bare QRCodeReader - there's no ML Kit / CameraX-barcode helper in this project's
- *  dependencies, only raw zxing-core, so the YUV -> luminance -> BinaryBitmap plumbing is
- *  done by hand here rather than assuming a higher-level scanning API exists. */
+@Composable
+private fun ViewfinderOverlay(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier.padding(32.dp)) {
+        val len = size.minDimension * 0.16f
+        val stroke = 4.dp.toPx()
+        val color = BeaconColors.thisDevice
+        val w = size.width
+        val h = size.height
+        // Top-left
+        drawLine(color, Offset(0f, 0f), Offset(len, 0f), stroke, StrokeCap.Round)
+        drawLine(color, Offset(0f, 0f), Offset(0f, len), stroke, StrokeCap.Round)
+        // Top-right
+        drawLine(color, Offset(w, 0f), Offset(w - len, 0f), stroke, StrokeCap.Round)
+        drawLine(color, Offset(w, 0f), Offset(w, len), stroke, StrokeCap.Round)
+        // Bottom-left
+        drawLine(color, Offset(0f, h), Offset(len, h), stroke, StrokeCap.Round)
+        drawLine(color, Offset(0f, h), Offset(0f, h - len), stroke, StrokeCap.Round)
+        // Bottom-right
+        drawLine(color, Offset(w, h), Offset(w - len, h), stroke, StrokeCap.Round)
+        drawLine(color, Offset(w, h), Offset(w, h - len), stroke, StrokeCap.Round)
+    }
+}
+
 @Composable
 private fun QrScannerView(onDecoded: (String) -> Unit) {
-    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var hasDecoded by remember { mutableStateOf(false) }
 
     AndroidView(
         modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(SparkShapes.large),
         factory = { ctx ->
-            // SurfaceView (PreviewView's default backing) punches through the normal View
-            // hierarchy and ignores Compose's clip/rounded-corner modifiers entirely - that's
-            // why the feed was bleeding past the dialog's rounded corners. TextureView-based
-            // COMPATIBLE mode draws like a regular View and respects the clip on the Box below.
             val previewView = PreviewView(ctx).apply {
                 implementationMode = PreviewView.ImplementationMode.COMPATIBLE
             }
@@ -264,7 +425,7 @@ private fun QrScannerView(onDecoded: (String) -> Unit) {
                     provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
                 } catch (_: Exception) {
                 }
-            }, androidx.core.content.ContextCompat.getMainExecutor(ctx))
+            }, ContextCompat.getMainExecutor(ctx))
 
             previewView
         },
@@ -277,14 +438,13 @@ private fun decodeFrame(imageProxy: ImageProxy, reader: QRCodeReader, onText: (S
     val data = ByteArray(buffer.remaining())
     buffer.get(data)
     val source = PlanarYUVLuminanceSource(
-        data, imageProxy.width, imageProxy.height, 0, 0, imageProxy.width, imageProxy.height, false
+        data, imageProxy.width, imageProxy.height, 0, 0, imageProxy.width, imageProxy.height, false,
     )
     val bitmap = BinaryBitmap(HybridBinarizer(source))
     try {
         val result = reader.decode(bitmap)
         onText(result.text)
     } catch (_: NotFoundException) {
-        // No code in this frame - normal, just try the next one.
     } catch (_: Exception) {
     } finally {
         reader.reset()

@@ -1,20 +1,31 @@
 package com.willyshare.willykez.ui
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
 import android.net.wifi.p2p.WifiP2pDevice
 import android.os.Environment
+import android.os.PowerManager
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.willyshare.willykez.net.BleNearbyDevice
-import com.willyshare.willykez.net.BleNearbyManager
+import com.willyshare.willykez.core.ConnectionDiagnostics
+import com.willyshare.willykez.core.LinkState
+import com.willyshare.willykez.core.SessionPhase
+import com.willyshare.willykez.core.SessionSnapshot
+import com.willyshare.willykez.core.TransferDirection
+import com.willyshare.willykez.core.TransferProgress
+import com.willyshare.willykez.core.TransportKind
+import com.willyshare.willykez.core.FileTransferStatus
 import com.willyshare.willykez.data.FileItemEntity
-import com.willyshare.willykez.data.PulseDatabase
 import com.willyshare.willykez.data.StoragePrefs
 import com.willyshare.willykez.data.TransferEntity
-import com.willyshare.willykez.net.DeviceFiles
+import com.willyshare.willykez.data.TransferRepository
+import com.willyshare.willykez.net.BleNearbyDevice
+import com.willyshare.willykez.net.BleNearbyManager
 import com.willyshare.willykez.net.FileReceiveServer
 import com.willyshare.willykez.net.FileSenderClient
+import com.willyshare.willykez.net.LocalBleInfo
 import com.willyshare.willykez.net.LocalFileNode
 import com.willyshare.willykez.net.LocalFileSystem
 import com.willyshare.willykez.net.NetworkUtils
@@ -24,14 +35,20 @@ import com.willyshare.willykez.net.SafFileWriter
 import com.willyshare.willykez.net.SendableFile
 import com.willyshare.willykez.net.StorageRoot
 import com.willyshare.willykez.net.TRANSFER_PORT
-import com.willyshare.willykez.net.TransferProgress
+import com.willyshare.willykez.net.TransferOptions
 import com.willyshare.willykez.net.WifiDirectManager
 import com.willyshare.willykez.net.performPinHandshake
+import com.willyshare.willykez.net.protocol.SessionControlRegistry
 import com.willyshare.willykez.service.SparkTransferService
 import com.willyshare.willykez.util.NotificationHelper
+import com.willyshare.willykez.util.RecentDevicesStore
+import com.willyshare.willykez.util.TransferCancelBus
 import com.willyshare.willykez.util.UpdateChecker
 import com.willyshare.willykez.util.UpdateInfo
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -39,102 +56,374 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.nio.channels.SocketChannel
 import java.util.UUID
 
-/** How the current outgoing transfer's target was resolved. */
 enum class TargetSource { WIFI_DIRECT, QR_PAIR, NONE }
 
-/**
- * Single, unified "what's going on right now" signal - replaces having to separately check
- * targetSource / hostHasPeer / senderConnected / progress in every screen to answer the
- * same question. This is step one of the state-machine work; screens can adopt it
- * incrementally.
- */
-enum class LinkState { IDLE, RESOLVING, CONNECTED, TRANSFERRING }
-
-/** Intermediate tuple for the 5-way [combine] below - kotlinx's typed `combine` overloads only
- *  go up to 5 flows, and a 6th (BLE resolving signal) needs to fold in afterward. */
-private data class LinkPhase(
-    val source: TargetSource,
-    val hostPeer: Boolean,
-    val senderConn: Boolean,
-    val sendTotal: Long,
-    val sendComplete: Boolean,
-    val recvTotal: Long,
-    val recvComplete: Boolean
-)
-
-/** Matches FileTransfer.kt's own handshake socket timeout, so the local confirm prompt and
- *  the underlying socket read time out around the same moment rather than one hanging on
- *  after the other has already given up. */
 private const val HANDSHAKE_UI_TIMEOUT_MS = 30_000L
+private const val CONNECT_WATCHDOG_MS = 16_000L
 
 class PulseViewModel(application: Application) : AndroidViewModel(application) {
-    private val dao = PulseDatabase.getDatabase(application).pulseDao()
     private val appContext get() = getApplication<Application>()
+    private val repository = TransferRepository(application)
     private val storagePrefs = StoragePrefs(application)
+    private val sessionRegistry = SessionControlRegistry()
 
-    // ---- Real networking components ----
-    val wifiDirect = WifiDirectManager(application)
-    /** BLE is discovery/bootstrap only - see [BleNearbyManager]'s own doc comment. It hands
-     *  its found devices' Wi-Fi Direct addresses to [WifiDirectManager.connectByAddress]; no
-     *  file bytes ever move over Bluetooth. */
-    val bleNearby = BleNearbyManager(application).apply {
-        localInfoProvider = {
-            com.willyshare.willykez.net.LocalBleInfo(
-                name = wifiDirect.thisDeviceName.value,
-                wifiP2pAddress = wifiDirect.thisDeviceAddress.value,
-                // Only advertise "ready" while actually listening and not already mid-transfer
-                // with someone else - avoids a sender's BLE scan showing this device as an
-                // easy target when it would really just queue behind an active transfer.
-                readyToReceive = fileReceiver.isListening.value && !fileReceiver.senderConnected.value
-            )
-        }
-    }
-    val nearbyBleDevices: StateFlow<List<BleNearbyDevice>> = bleNearby.nearbyDevices
-    private val fileSender = FileSenderClient(application)
-    private val defaultReceiveDir: File
-        // getExternalFilesDir() is always sandboxed under Android/data/<package>/... regardless
-        // of the subfolder name passed to it - that's an app-scoped directory Android itself
-        // enforces, not something a path string can override. To land in the public Download
-        // folder like a normal downloaded file, this has to go through
-        // getExternalStorageDirectory() instead, which MANAGE_EXTERNAL_STORAGE (already
-        // declared for the folder browser) grants direct access to.
-        get() = File(Environment.getExternalStorageDirectory(), "Download/Sharing-Plus").apply { mkdirs() }
-
-    /** Where a custom "save received files to" folder currently points, or null for the app default. */
+    // ---- Preferences ----
     val receiveTreeUri: StateFlow<String?> = storagePrefs.receiveTreeUri
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
-
-    /** "Fast discovery (Bluetooth)" from Settings - on by default. See [setBleFastDiscoveryEnabled]. */
     val bleFastDiscoveryEnabled: StateFlow<Boolean> = storagePrefs.bleFastDiscoveryEnabled
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
+    val deviceAlias: StateFlow<String> = storagePrefs.deviceAlias
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
+    val autoResumeEnabled: StateFlow<Boolean> = storagePrefs.autoResumeEnabled
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
+    val verifyChecksumEnabled: StateFlow<Boolean> = storagePrefs.verifyChecksumEnabled
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
+    val highSpeedMode: StateFlow<Boolean> = storagePrefs.highSpeedDefaultEnabled
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
+
+    // ---- Networking layer ----
+    val wifiDirect = WifiDirectManager(application)
+    val thisDeviceName: StateFlow<String> = combine(deviceAlias, wifiDirect.thisDeviceName) { alias, hw ->
+        alias.ifBlank { hw }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), android.os.Build.MODEL ?: "This device")
+
+    private val defaultReceiveDir: File
+        get() = File(Environment.getExternalStorageDirectory(), "Download/Sharing-Plus").apply { mkdirs() }
+
+    private fun currentTransferOptions() = TransferOptions(
+        verifyChecksum = verifyChecksumEnabled.value,
+        allowResume = autoResumeEnabled.value,
+    )
+
+    private val fileSender = FileSenderClient(
+        context = application,
+        registry = sessionRegistry,
+        onStreamCountChanged = { count -> updateDiagnostics { it.copy(activeStreams = count) } },
+    )
 
     private val fileReceiver = FileReceiveServer(
         targetProvider = {
-            val treeUriString = receiveTreeUri.value
-            val treeUri = treeUriString?.let { Uri.parse(it) }
-            if (treeUri != null && SafFileWriter.isAccessible(appContext, treeUri)) {
-                ReceiveTarget.Tree(appContext, treeUri)
+            val uri = receiveTreeUri.value?.let { Uri.parse(it) }
+            if (uri != null && SafFileWriter.isAccessible(appContext, uri)) {
+                ReceiveTarget.Tree(appContext, uri)
             } else {
                 ReceiveTarget.Plain(defaultReceiveDir)
             }
         },
+        optionsProvider = ::currentTransferOptions,
+        registry = sessionRegistry,
+        onSessionStarted = { sessionId, peerIp, isPullResponse ->
+            _session.update { cur ->
+                val dir = if (isPullResponse) TransferDirection.SEND else TransferDirection.RECEIVE
+                cur.copy(
+                    sessionId = sessionId,
+                    phase = SessionPhase.TRANSFERRING,
+                    direction = dir,
+                    peerIp = peerIp.ifBlank { cur.peerIp },
+                    transport = if (cur.transport == TransportKind.NONE) TransportKind.WIFI_DIRECT else cur.transport,
+                    canRetry = false,
+                    statusMessage = if (isPullResponse) "Sending queued files to peer…" else "Receiving files…",
+                )
+            }
+            updateDiagnostics {
+                it.copy(sessionId = sessionId, peerAddress = peerIp, lastEventMessage = "Peer session started")
+            }
+            acquireTransferWakeLock()
+        },
         onPullRequested = ::handleIncomingPullRequest,
-        onHandshakeRequested = { pin, peerName, isPullIntent ->
-            if (com.willyshare.willykez.util.RecentDevicesStore.isTrustedByName(appContext, peerName)) {
+        onHandshakeRequested = { pin, peerName, isPullIntent, sessionId ->
+            if (RecentDevicesStore.isTrustedByName(appContext, peerName)) {
+                _session.update { it.copy(peerName = peerName, sessionId = sessionId) }
                 true
             } else {
-                requestLocalPinConfirm(pin, peerName, isPullIntent = isPullIntent)
+                requestLocalPinConfirm(pin, peerName, isPullIntent, sessionId)
             }
-        }
+        },
+        onStreamCountChanged = { count -> updateDiagnostics { it.copy(activeStreams = count) } },
     )
 
-    /** Human-readable label for Settings: either the default path or the picked folder's name. */
+    val bleNearby = BleNearbyManager(application).apply {
+        localInfoProvider = {
+            LocalBleInfo(
+                name = thisDeviceName.value,
+                wifiP2pAddress = wifiDirect.thisDeviceAddress.value,
+                readyToReceive = fileReceiver.isListening.value && !fileReceiver.senderConnected.value,
+            )
+        }
+    }
+
+    // ---- Unified session state ----
+    private val _session = MutableStateFlow(SessionSnapshot())
+    val session: StateFlow<SessionSnapshot> = _session.asStateFlow()
+
+    val linkState: StateFlow<LinkState> = _session.map { it.linkState }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), LinkState.IDLE)
+
+    val nearbyBleDevices: StateFlow<List<BleNearbyDevice>> = bleNearby.nearbyDevices
+    val discoveredDevices: StateFlow<List<WifiP2pDevice>> = wifiDirect.peers
+    val isDiscovering: StateFlow<Boolean> = wifiDirect.isDiscovering
+    val wifiDirectError: StateFlow<String?> = wifiDirect.lastError
+    val isListening: StateFlow<Boolean> = fileReceiver.isListening
+    val senderConnected: StateFlow<Boolean> = fileReceiver.senderConnected
+    val hostHasPeer: StateFlow<Boolean> = wifiDirect.hostHasPeer
+    val connectedPeerIp: StateFlow<String?> = fileReceiver.lastPeerIp
+    val sendProgress: StateFlow<TransferProgress> = fileSender.progress
+    val receiveProgress: StateFlow<TransferProgress> = fileReceiver.progress
+
+    val targetIp = MutableStateFlow<String?>(null)
+    val targetPort = MutableStateFlow(TRANSFER_PORT)
+    val targetName = MutableStateFlow<String?>(null)
+    val targetSource = MutableStateFlow(TargetSource.NONE)
+    val currentSessionIsPull = MutableStateFlow(false)
+    val canRetryCurrentSession = MutableStateFlow(false)
+    val myQrPayload = MutableStateFlow<String?>(null)
+    val fastConnectStatus = MutableStateFlow<String?>(null)
+    val qrGroupState = MutableStateFlow<QrGroupState>(QrGroupState.Idle)
+    val isFastConnectSupported: Boolean get() = wifiDirect.isFastConnectSupported
+    val connectTimeoutMessage = MutableStateFlow<String?>(null)
+    val renamedFileNotice = MutableStateFlow<String?>(null)
+
+    sealed interface QrGroupState {
+        data object Idle : QrGroupState
+        data object Creating : QrGroupState
+        data class Ready(val label: String, val is5Ghz: Boolean) : QrGroupState
+        data class Fallback(val message: String) : QrGroupState
+        data class Failed(
+            val message: String,
+            val needsWifi: Boolean = false,
+            val needsPermission: Boolean = false,
+        ) : QrGroupState
+    }
+
+    // ---- Persisted catalog & history ----
+    val transfers: StateFlow<List<TransferEntity>> = repository.transfers
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val allFiles: StateFlow<List<FileItemEntity>> = repository.allFiles
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val isLoadingFiles = MutableStateFlow(false)
+    val isLoadingApps = MutableStateFlow(false)
+    val selectedCategoryTab = MutableStateFlow("Photos")
+
+    // ---- Folder browser ----
+    val storageRoots: List<StorageRoot> by lazy { LocalFileSystem.storageRoots(appContext) }
+    val browsePathStack = MutableStateFlow<List<String>>(emptyList())
+    val browseEntries = MutableStateFlow<List<LocalFileNode>>(emptyList())
+    val browseLoading = MutableStateFlow(false)
+    val browseSelectedFiles = MutableStateFlow<Set<String>>(emptySet())
+    val browseSelectedFolders = MutableStateFlow<Set<String>>(emptySet())
+    val browseSelectionSummary = MutableStateFlow(0 to 0L)
+
+    // ---- Shared-in files & cart summary ----
+    val pendingSharedFiles = MutableStateFlow<List<SendableFile>>(emptyList())
+
+    val hasPendingCart: StateFlow<Boolean> = combine(
+        allFiles, browseSelectionSummary, pendingSharedFiles
+    ) { files, browseSummary, shared ->
+        files.any { it.isSelected } || browseSummary.first > 0 || shared.isNotEmpty()
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+    data class PendingCartSummary(
+        val count: Int,
+        val totalBytes: Long,
+        val previewNames: List<String>,
+        val previewSources: List<Pair<String?, String>>,
+    )
+
+    val pendingCartSummary: StateFlow<PendingCartSummary> = combine(
+        allFiles, browseSelectionSummary, pendingSharedFiles
+    ) { files, browseSummary, shared ->
+        val selected = files.filter { it.isSelected }
+        val count = selected.size + browseSummary.first + shared.size
+        val bytes = selected.sumOf { it.sizeBytes } + browseSummary.second + shared.sumOf { it.sizeBytes }
+        val previewNames = (selected.map { it.name } + shared.map { it.name }).take(6)
+        val previewSources = (selected.map { it.displaySource() to it.category } + shared.map { null to "Documents" }).take(6)
+        PendingCartSummary(count, bytes, previewNames, previewSources)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PendingCartSummary(0, 0, emptyList(), emptyList()))
+
+    // ---- Recent / Trusted devices ----
+    private val _recentDevices = MutableStateFlow(RecentDevicesStore.load(appContext))
+    val recentDevices: StateFlow<List<RecentDevicesStore.RecentDevice>> = _recentDevices.asStateFlow()
+    private var pendingConnectDevice: WifiP2pDevice? = null
+
+    // ---- PIN Confirmation ----
+    data class PendingPinConfirmation(
+        val pin: String,
+        val peerLabel: String,
+        val isIncoming: Boolean,
+        val isPullIntent: Boolean,
+    )
+
+    val pinConfirmation = MutableStateFlow<PendingPinConfirmation?>(null)
+    private var pinDeferred: CompletableDeferred<Boolean>? = null
+    private var activeHandshakeChannel: SocketChannel? = null
+
+    // ---- Manual update checker ----
+    val updateInfo = MutableStateFlow<UpdateInfo?>(null)
+    val isCheckingUpdate = MutableStateFlow(false)
+    val hasCheckedUpdate = MutableStateFlow(false)
+
+    private var transferJob: Job? = null
+    private var connectWatchdogJob: Job? = null
+    private var pendingQrJoin = false
+    private var hasLoadedDeviceFiles = false
+    private var transferWakeLock: PowerManager.WakeLock? = null
+
+    init {
+        wifiDirect.onLinkLost = {
+            if (_session.value.isActiveTransfer) {
+                updateDiagnostics { it.copy(lastEventMessage = "Wi-Fi link dropped — retrying") }
+                _session.update { it.copy(phase = SessionPhase.RECONNECTING, statusMessage = "Link dropped — waiting to resume…") }
+            } else if (_session.value.phase == SessionPhase.CONNECTED || _session.value.phase == SessionPhase.CONNECTING_P2P) {
+                targetIp.value = null
+                targetSource.value = TargetSource.NONE
+                _session.update {
+                    it.copy(
+                        phase = SessionPhase.IDLE,
+                        transport = TransportKind.NONE,
+                        statusMessage = "Peer disconnected",
+                    )
+                }
+            }
+        }
+        wifiDirect.start()
+        observeNetworking()
+        startReceiving()
+        prefetchDeviceFilesIfPermitted()
+    }
+
+    private fun observeNetworking() {
+        viewModelScope.launch {
+            wifiDirect.connectionInfo.collect { info ->
+                if (info != null && info.groupFormed && !info.isGroupOwner && info.groupOwnerAddress != null) {
+                    connectWatchdogJob?.cancel()
+                    connectTimeoutMessage.value = null
+                    val ip = info.groupOwnerAddress.hostAddress
+                    targetIp.value = ip
+                    targetPort.value = TRANSFER_PORT
+                    targetSource.value = TargetSource.WIFI_DIRECT
+                    val transport = if (highSpeedMode.value && isFastConnectSupported) TransportKind.WIFI_DIRECT_5GHZ else TransportKind.WIFI_DIRECT
+                    _session.update {
+                        it.copy(
+                            phase = if (it.isActiveTransfer) it.phase else SessionPhase.CONNECTED,
+                            peerIp = ip,
+                            peerName = targetName.value ?: it.peerName ?: "Nearby device",
+                            transport = transport,
+                            statusMessage = "Connected over ${transport.label}",
+                        )
+                    }
+                    updateDiagnostics {
+                        it.copy(transport = transport, peerAddress = ip.orEmpty(), p2pGroupOwner = false, lastEventMessage = "P2P link ready")
+                    }
+                    NotificationHelper.notifyConnectionStatus(appContext, true, targetName.value)
+                    pendingConnectDevice?.let { device ->
+                        RecentDevicesStore.recordConnection(appContext, device.deviceName, device.deviceAddress)
+                        _recentDevices.value = RecentDevicesStore.load(appContext)
+                        pendingConnectDevice = null
+                    }
+                    if (!hasPendingCart.value && !pendingQrJoin && transferJob == null) {
+                        startPullSession { }
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            wifiDirect.hostHasPeer.collect { hasPeer ->
+                if (hasPeer) {
+                    _session.update {
+                        it.copy(
+                            phase = if (it.isActiveTransfer) it.phase else SessionPhase.CONNECTED,
+                            transport = if (highSpeedMode.value && isFastConnectSupported) TransportKind.WIFI_DIRECT_5GHZ else TransportKind.WIFI_DIRECT,
+                            statusMessage = "Peer joined your group",
+                        )
+                    }
+                    updateDiagnostics { it.copy(p2pGroupOwner = true, lastEventMessage = "Peer joined group") }
+                    NotificationHelper.notifyConnectionStatus(appContext, true, "Nearby device")
+                }
+            }
+        }
+        viewModelScope.launch {
+            bleFastDiscoveryEnabled.collect { enabled ->
+                if (enabled) bleNearby.start() else bleNearby.stop()
+            }
+        }
+        viewModelScope.launch {
+            TransferCancelBus.cancelRequested.collect { cancelTransferSession() }
+        }
+        viewModelScope.launch {
+            sendProgress.collect { progress -> syncProgressIntoSession(progress, isSending = true) }
+        }
+        viewModelScope.launch {
+            receiveProgress.collect { progress -> syncProgressIntoSession(progress, isSending = false) }
+        }
+    }
+
+    private fun syncProgressIntoSession(progress: TransferProgress, isSending: Boolean) {
+        if (progress.sessionId.isBlank()) return
+        val current = _session.value
+        val matchesDirection = (isSending && current.direction == TransferDirection.SEND) ||
+            (!isSending && current.direction == TransferDirection.RECEIVE) ||
+            current.sessionId == progress.sessionId
+        if (!matchesDirection && current.isActiveTransfer) return
+
+        val phase = when {
+            progress.isComplete && progress.error == null -> SessionPhase.COMPLETED
+            progress.error == "Cancelled" -> SessionPhase.CANCELLED
+            progress.error != null -> SessionPhase.FAILED
+            progress.isConnecting -> SessionPhase.PREPARING
+            progress.activeAttempt > 1 -> SessionPhase.RECONNECTING
+            progress.files.any { it.status == FileTransferStatus.VERIFYING } -> SessionPhase.VERIFYING
+            progress.files.isNotEmpty() || progress.overallTotal > 0L -> SessionPhase.TRANSFERRING
+            else -> current.phase
+        }
+
+        _session.update {
+            it.copy(
+                sessionId = progress.sessionId,
+                phase = phase,
+                direction = if (isSending) TransferDirection.SEND else TransferDirection.RECEIVE,
+                progress = progress,
+                statusMessage = when (phase) {
+                    SessionPhase.RECONNECTING -> "Reconnecting (${progress.activeAttempt}/${progress.maxAttempts})…"
+                    SessionPhase.VERIFYING -> "Verifying integrity…"
+                    SessionPhase.COMPLETED -> if (progress.verifiedCount > 0) "Verified ${progress.verifiedCount}/${progress.files.size} files" else "Transfer complete"
+                    SessionPhase.CANCELLED -> "Transfer cancelled"
+                    SessionPhase.FAILED -> progress.error ?: "Transfer interrupted"
+                    else -> it.statusMessage
+                },
+            )
+        }
+
+        if (phase == SessionPhase.TRANSFERRING || phase == SessionPhase.RECONNECTING) {
+            NotificationHelper.updateProgress(appContext, isSending = isSending, progress = progress)
+        } else if (phase == SessionPhase.COMPLETED || phase == SessionPhase.CANCELLED || phase == SessionPhase.FAILED) {
+            releaseTransferWakeLock()
+            NotificationHelper.restoreIdleListening(appContext)
+        }
+    }
+
+    private fun updateDiagnostics(transform: (ConnectionDiagnostics) -> ConnectionDiagnostics) {
+        _session.update {
+            it.copy(
+                diagnostics = transform(it.diagnostics).copy(
+                    checksumEnabled = verifyChecksumEnabled.value,
+                    autoResumeEnabled = autoResumeEnabled.value,
+                    lastUpdatedMs = System.currentTimeMillis(),
+                )
+            )
+        }
+    }
+
+    // ---- Preferences actions ----
     fun receiveDestinationLabel(uriString: String?): String {
         val treeUri = uriString?.let { Uri.parse(it) }
         return if (treeUri != null && SafFileWriter.isAccessible(appContext, treeUri)) {
@@ -148,284 +437,137 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { storagePrefs.setReceiveTreeUri(treeUri?.toString()) }
     }
 
-    // ---- Persisted data ----
-    val transfers: StateFlow<List<TransferEntity>> = dao.getAllTransfers()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val allFiles: StateFlow<List<FileItemEntity>> = dao.getAllFiles()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val isLoadingFiles = MutableStateFlow(false)
-    val selectedCategoryTab = MutableStateFlow("Photos")
-
-    // ---- Full-device folder browser (internal storage + SD card, folders included) ----
-    val storageRoots: List<StorageRoot> by lazy { LocalFileSystem.storageRoots(appContext) }
-    /** Empty = showing the root volume list; each entry is one level deeper. */
-    val browsePathStack = MutableStateFlow<List<String>>(emptyList())
-    val browseEntries = MutableStateFlow<List<LocalFileNode>>(emptyList())
-    val browseLoading = MutableStateFlow(false)
-    /** Individually-checked file paths. */
-    val browseSelectedFiles = MutableStateFlow<Set<String>>(emptySet())
-    /** Whole-folder checks - resolved to their files at send time. */
-    val browseSelectedFolders = MutableStateFlow<Set<String>>(emptySet())
-    /** (file count, total bytes) across both selection sets, recomputed after each toggle. */
-    val browseSelectionSummary = MutableStateFlow(0 to 0L)
-
-    // ---- Wi-Fi Direct discovery (Send flow, primary QuickShare-style option) ----
-    val discoveredDevices: StateFlow<List<WifiP2pDevice>> = wifiDirect.peers
-    val isDiscovering: StateFlow<Boolean> = wifiDirect.isDiscovering
-    val thisDeviceName: StateFlow<String> = wifiDirect.thisDeviceName
-    val wifiDirectError: StateFlow<String?> = wifiDirect.lastError
-
-    // ---- Resolved send target (either a Wi-Fi Direct peer or a scanned QR pairing code) ----
-    val targetIp = MutableStateFlow<String?>(null)
-    val targetPort = MutableStateFlow(TRANSFER_PORT)
-    val targetName = MutableStateFlow<String?>(null)
-    val targetSource = MutableStateFlow(TargetSource.NONE)
-
-    // ---- Receive flow ----
-    val isListening: StateFlow<Boolean> = fileReceiver.isListening
-    val senderConnected: StateFlow<Boolean> = fileReceiver.senderConnected
-    val receiveProgress: StateFlow<TransferProgress> = fileReceiver.progress
-
-    /** Fires the moment a peer joins this device's Wi-Fi Direct group at the P2P layer -
-     *  well before any TCP connection, let alone the handshake or a real transfer, exists.
-     *  [senderConnected] only flips once a TCP socket is actually accepted, which is much
-     *  later: the other device still has to open the handshake connection, both people have
-     *  to confirm the match code, and only then does the real transfer connection open. In
-     *  between, the OTHER device's own screen already shows itself as "connected" (its
-     *  targetIp gets set the instant the P2P link forms), while this device was still showing
-     *  a bare "waiting/listening" state with zero indication anything had happened yet - two
-     *  phones side by side visibly disagreeing about whether they were connected. Screens
-     *  should treat hostHasPeer as an earlier "linked" milestone, distinct from and prior to
-     *  senderConnected's "actively talking" milestone. */
-    val hostHasPeer: StateFlow<Boolean> = wifiDirect.hostHasPeer
-
-    /** The IP of whoever most recently connected to this device - lets Receive offer "send
-     *  files to them too" without the person ever having to leave and re-find the same peer.
-     *  See [FileReceiveServer.lastPeerIp] for the full rationale. */
-    val connectedPeerIp: StateFlow<String?> = fileReceiver.lastPeerIp
-
-    /**
-     * Sharing here was never meant to be a one-way street: once two devices have found each
-     * other, either side should be able to push files to the other without backing all the
-     * way out and re-discovering them from scratch. This reuses targetIp/targetSource - the
-     * exact same fields the normal Send flow already sets - so the existing SelectFiles →
-     * Transfer push path just works unmodified once this is called; the only difference is
-     * *what* set them (a previously-accepted incoming connection, not a fresh outbound dial).
-     */
-    fun prepareSendToConnectedPeer() {
-        val ip = connectedPeerIp.value ?: return
-        targetIp.value = ip
-        targetPort.value = TRANSFER_PORT
-        targetName.value = targetName.value ?: "Connected device"
-        targetSource.value = TargetSource.WIFI_DIRECT
-    }
-
-    // ---- Send flow progress ----
-    val sendProgress: StateFlow<TransferProgress> = fileSender.progress
-
-    /** Which of [sendProgress]/[receiveProgress] the Transferring screen should actually read -
-     *  set the instant a session starts, not inferred after the fact from which progress flow
-     *  happens to have a non-zero total yet (both can legitimately read zero for a moment right
-     *  after the handshake, before the first byte count arrives). */
-    val currentSessionIsPull = MutableStateFlow(false)
-
-    /** True only for the two paths this device itself explicitly initiated
-     *  (startTransferSession/startPullSession) - a passive receive (someone else connected and
-     *  pushed to us) never sets this, since there's nothing on this side to "retry": the other
-     *  device is the one that would need to resend. Backs the Retry button on a failed transfer. */
-    val canRetryCurrentSession = MutableStateFlow(false)
-
-    val myQrPayload = MutableStateFlow<String?>(null)
-    /** "High-speed Mode" toggle (mirrors Xender's): creates our own 5GHz Wi-Fi Direct
-     *  group instead of relying on whatever Wi-Fi network happens to be shared. */
-    val highSpeedMode = MutableStateFlow(false)
-    val fastConnectStatus = MutableStateFlow<String?>(null)
-    val isFastConnectSupported: Boolean get() = wifiDirect.isFastConnectSupported
-
-    /** One combined signal for "what's going on right now," usable from any screen. */
-    /** True while a BLE sighting exists whose Wi-Fi Direct address hasn't resolved yet via
-     *  GATT - drives [LinkState.RESOLVING] so screens can show a distinct "found, identifying…"
-     *  treatment instead of lumping it in with plain idle/scanning. */
-    private val hasUnresolvedBleSighting: StateFlow<Boolean> = nearbyBleDevices
-        .map { list -> list.any { it.wifiP2pAddress == null } }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
-
-    val linkState: StateFlow<LinkState> = combine(
-        targetSource, wifiDirect.hostHasPeer, fileReceiver.senderConnected, sendProgress, receiveProgress
-    ) { source, hostPeer, senderConn, sendP, recvP ->
-        LinkPhase(source, hostPeer, senderConn, sendP.overallTotal, sendP.isComplete, recvP.overallTotal, recvP.isComplete)
-    }.combine(hasUnresolvedBleSighting) { phase, resolving ->
-        when {
-            (phase.sendTotal > 0 && !phase.sendComplete) || (phase.recvTotal > 0 && !phase.recvComplete) ->
-                LinkState.TRANSFERRING
-            phase.source != TargetSource.NONE || phase.hostPeer || phase.senderConn -> LinkState.CONNECTED
-            resolving -> LinkState.RESOLVING
-            else -> LinkState.IDLE
-        }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), LinkState.IDLE)
-
-    init {
-        wifiDirect.start()
-        viewModelScope.launch {
-            wifiDirect.connectionInfo.collect { info ->
-                // CLIENT side only: "groupFormed" also fires the instant a HOST forms its
-                // own solo group (zero peers yet) - that used to be misread as "connected"
-                // the moment the QR screen opened. Only trust this signal when we are
-                // definitely the joining client of someone else's group.
-                if (info != null && info.groupFormed && !info.isGroupOwner && info.groupOwnerAddress != null) {
-                    connectWatchdogJob?.cancel()
-                    connectTimeoutMessage.value = null
-                    targetIp.value = info.groupOwnerAddress.hostAddress
-                    targetPort.value = TRANSFER_PORT
-                    targetSource.value = TargetSource.WIFI_DIRECT
-                    NotificationHelper.notifyConnectionStatus(appContext, connected = true, deviceName = targetName.value)
-
-                    pendingConnectDevice?.let { device ->
-                        com.willyshare.willykez.util.RecentDevicesStore.recordConnection(appContext, device.deviceName, device.deviceAddress)
-                        _recentDevices.value = com.willyshare.willykez.util.RecentDevicesStore.load(appContext)
-                        pendingConnectDevice = null
-                    }
-
-                    // Real gotcha: Wi-Fi Direct's Group Owner negotiation is a genuine
-                    // two-way negotiation. Setting groupOwnerIntent low is only a hint - on
-                    // some chipsets/OEM pairs, or just due to the tie-breaker bit, the
-                    // device that TAPPED a peer to connect (expecting to stay Client and
-                    // push its cart) can end up as Group Owner instead, while the OTHER
-                    // device becomes Client. Before this fix, that flip meant: the intended
-                    // sender's targetIp never got set (see the isGroupOwner branch below -
-                    // there wasn't one), and the intended receiver had targetIp set but
-                    // nothing telling it to do anything with it. Both sides would just sit
-                    // there looking "stuck," with zero feedback, indefinitely.
-                    //
-                    // Fix: whichever device actually lands as Client checks whether IT has
-                    // a cart queued. If yes, push (unchanged, the common/expected path). If
-                    // no, it's not the intended sender - auto-pull from the Group Owner
-                    // instead, exactly like scanning a QR would. This makes the outcome
-                    // self-correcting no matter which way the P2P negotiation actually goes.
-                    //
-                    // Scoped away from the QR pull flow: that flow also forms a real P2P
-                    // group (Fast Connect), which fires this exact same collector once the
-                    // join completes - but ScanQrDialog already calls startPullSession()
-                    // itself the moment the scan succeeds. pendingQrJoin covers that whole
-                    // window so this doesn't race it into a second, duplicate pull attempt.
-                    // transferJob == null is a second guard: WIFI_P2P_CONNECTION_CHANGED_ACTION
-                    // can legitimately fire more than once for what's logically the same
-                    // "still connected, nothing changed" state, and startPullSession() itself
-                    // has no re-entry guard of its own - without this, a re-fire mid-pull
-                    // would silently start a second, overlapping attempt at the same target.
-                    if (!hasPendingCart.value && !pendingQrJoin && transferJob == null) {
-                        startPullSession { }
-                    }
-                }
-            }
-        }
-        viewModelScope.launch {
-            // HOST side: only a real, non-empty client list counts as "someone connected."
-            wifiDirect.hostHasPeer.collect { hasPeer ->
-                if (hasPeer) {
-                    NotificationHelper.notifyConnectionStatus(appContext, connected = true, deviceName = "Nearby device")
-                }
-            }
-        }
-        viewModelScope.launch {
-            fileReceiver.senderConnected.collect { connected ->
-                if (connected) NotificationHelper.notifyConnectionStatus(appContext, connected = true, deviceName = "Nearby device")
-            }
-        }
-        viewModelScope.launch {
-            // Notification's Cancel action - see TransferCancelBus's doc comment for why this
-            // is a bus rather than a direct reference.
-            com.willyshare.willykez.util.TransferCancelBus.cancelRequested.collect {
-                cancelTransferSession()
-            }
-        }
-        viewModelScope.launch {
-            receiveProgress.collect { progress ->
-                if (!progress.isConnecting && progress.overallTotal > 0 && !progress.isComplete) {
-                    NotificationHelper.updateProgress(appContext, isSending = false, progress)
-                }
-            }
-        }
-        viewModelScope.launch {
-            sendProgress.collect { progress ->
-                if (progress.overallTotal > 0 && !progress.isComplete) {
-                    NotificationHelper.updateProgress(appContext, isSending = true, progress)
-                }
-            }
-        }
-        // Receiving is now always-on for the lifetime of the app process, independent of
-        // which screen is open - matches how Xender/Quick Share stay reachable in the
-        // background instead of only listening while a specific screen is on top.
-        startReceiving()
-        refreshMyQrPayload()
-        // Prefetched here rather than waiting for the Select Files screen to open, so the
-        // picker already has data (or is at least already mid-scan) by the time someone
-        // actually taps into it - see loadDeviceFiles()'s own doc comment for why this is
-        // staged into a fast part and a slow (Apps) part rather than one blocking call.
-        prefetchDeviceFilesIfPermitted()
-        // Reactive rather than a one-shot call at init{}: the persisted preference loads
-        // asynchronously from DataStore, and this also handles the user flipping the
-        // Settings toggle mid-session without needing a separate observer there too.
-        viewModelScope.launch {
-            bleFastDiscoveryEnabled.collect { enabled ->
-                if (enabled) bleNearby.start() else bleNearby.stop()
-            }
-        }
-    }
-
-    override fun onCleared() {
-        super.onCleared()
-        wifiDirect.stop()
-        fileReceiver.stop()
-        bleNearby.stop()
-        SparkTransferService.stopIfIdle(appContext)
-    }
-
-    /** Call once BLE permissions are confirmed granted (mirrors [startPeerDiscovery] for
-     *  Wi-Fi Direct) - safe to call repeatedly, [BleNearbyManager.start] is idempotent. */
-    fun refreshBle() {
-        if (bleFastDiscoveryEnabled.value) bleNearby.start()
-    }
-
-    /** Bound to the "Fast discovery (Bluetooth)" switch in Settings. Persists the choice and
-     *  starts/stops BLE immediately rather than waiting for the next app launch. */
     fun setBleFastDiscoveryEnabled(enabled: Boolean) {
         viewModelScope.launch { storagePrefs.setBleFastDiscoveryEnabled(enabled) }
         if (enabled) bleNearby.start() else bleNearby.stop()
     }
 
-    /**
-     * Connects using an address a BLE sighting already resolved, skipping Wi-Fi Direct's own
-     * discovery cycle entirely - see [BleNearbyManager] and [WifiDirectManager.connectByAddress].
-     * Falls straight through to the same result callback / connectionInfo collector as a
-     * normal peer-list tap, so nothing downstream (role self-correction, recent-devices
-     * recording, notifications) needs to know which path found the peer.
-     */
+    fun setDeviceAlias(alias: String) {
+        viewModelScope.launch { storagePrefs.setDeviceAlias(alias) }
+    }
+
+    fun setAutoResumeEnabled(enabled: Boolean) {
+        viewModelScope.launch { storagePrefs.setAutoResumeEnabled(enabled) }
+    }
+
+    fun setVerifyChecksumEnabled(enabled: Boolean) {
+        viewModelScope.launch { storagePrefs.setVerifyChecksumEnabled(enabled) }
+    }
+
+    fun setHighSpeedMode(enabled: Boolean) {
+        viewModelScope.launch { storagePrefs.setHighSpeedDefaultEnabled(enabled) }
+        refreshMyQrPayload(preferHighSpeed = enabled)
+    }
+
+    fun refreshBle() {
+        if (bleFastDiscoveryEnabled.value) bleNearby.start()
+    }
+
+    // ---- Discovery & connection ----
+    fun startPeerDiscovery() {
+        wifiDirect.refreshOwnDeviceInfo()
+        wifiDirect.startDiscovery()
+        if (_session.value.phase == SessionPhase.IDLE) {
+            _session.update { it.copy(phase = SessionPhase.DISCOVERING, statusMessage = "Scanning for nearby devices…") }
+        }
+    }
+
+    fun stopPeerDiscovery() {
+        wifiDirect.stopDiscovery()
+        if (_session.value.phase == SessionPhase.DISCOVERING) {
+            _session.update { it.copy(phase = SessionPhase.IDLE, statusMessage = null) }
+        }
+    }
+
+    fun connectToPeer(device: WifiP2pDevice, onStatus: (String) -> Unit) {
+        targetName.value = device.deviceName
+        pendingConnectDevice = device
+        _session.update {
+            it.copy(
+                phase = SessionPhase.CONNECTING_P2P,
+                peerName = device.deviceName,
+                transport = TransportKind.WIFI_DIRECT,
+                statusMessage = "Connecting to ${device.deviceName}…",
+            )
+        }
+        wifiDirect.connect(device) { ok, msg ->
+            onStatus(msg)
+            if (ok) armConnectWatchdog()
+            else _session.update { it.copy(phase = SessionPhase.FAILED, statusMessage = msg) }
+        }
+    }
+
     fun connectToBleDevice(device: BleNearbyDevice, onStatus: (String) -> Unit) {
         val address = device.wifiP2pAddress
         if (address == null) {
-            onStatus("Still identifying this device\u2026")
+            onStatus("Still identifying ${device.name}…")
             return
+        }
+        targetName.value = device.name
+        _session.update {
+            it.copy(
+                phase = SessionPhase.CONNECTING_P2P,
+                peerName = device.name,
+                transport = TransportKind.BLE_BOOTSTRAP,
+                statusMessage = "Linking to ${device.name}…",
+            )
         }
         wifiDirect.connectByAddress(address, device.name) { ok, msg ->
             onStatus(msg)
             if (ok) armConnectWatchdog()
+            else _session.update { it.copy(phase = SessionPhase.FAILED, statusMessage = msg) }
         }
     }
 
-    /**
-     * The one "panic button" reset: tears down whatever connection/pairing state exists
-     * (Wi-Fi Direct group or client link, any in-flight send) and returns everything to a
-     * clean idle state. This is what was missing before - a failed/half-formed connection
-     * used to just linger forever with no way to back out of it short of restarting the app.
-     */
+    fun connectToRecentDevice(device: RecentDevicesStore.RecentDevice, onStatus: (String) -> Unit) {
+        targetName.value = device.name
+        _session.update {
+            it.copy(
+                phase = SessionPhase.CONNECTING_P2P,
+                peerName = device.name,
+                transport = TransportKind.WIFI_DIRECT,
+                statusMessage = "Reconnecting to ${device.name}…",
+            )
+        }
+        wifiDirect.connectByAddress(device.address, device.name) { ok, msg ->
+            onStatus(msg)
+            if (ok) armConnectWatchdog()
+            else _session.update { it.copy(phase = SessionPhase.FAILED, statusMessage = msg) }
+        }
+    }
+
+    private fun armConnectWatchdog() {
+        connectWatchdogJob?.cancel()
+        connectTimeoutMessage.value = null
+        connectWatchdogJob = viewModelScope.launch {
+            delay(CONNECT_WATCHDOG_MS)
+            if (targetSource.value != TargetSource.WIFI_DIRECT && _session.value.phase == SessionPhase.CONNECTING_P2P) {
+                wifiDirect.disconnect()
+                pendingConnectDevice = null
+                val msg = "Connection timed out. Move closer and retry."
+                connectTimeoutMessage.value = msg
+                _session.update { it.copy(phase = SessionPhase.FAILED, statusMessage = msg) }
+            }
+        }
+    }
+
+    fun prepareSendToConnectedPeer() {
+        val ip = connectedPeerIp.value ?: return
+        targetIp.value = ip
+        targetPort.value = TRANSFER_PORT
+        targetName.value = targetName.value ?: _session.value.peerName ?: "Connected device"
+        targetSource.value = TargetSource.WIFI_DIRECT
+        _session.update {
+            it.copy(phase = SessionPhase.CONNECTED, peerIp = ip, statusMessage = "Ready to send back")
+        }
+    }
+
     fun resetConnection() {
         transferJob?.cancel()
         transferJob = null
         connectWatchdogJob?.cancel()
         connectTimeoutMessage.value = null
+        sessionRegistry.cancelAll()
         wifiDirect.stopDiscovery()
         wifiDirect.disconnect()
         wifiDirect.stopGroup()
@@ -434,151 +576,398 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         targetSource.value = TargetSource.NONE
         fastConnectStatus.value = null
         fileReceiver.clearLastPeer()
-        // NOTE: deliberately not calling SparkTransferService.stopIfIdle() here - receiving
-        // is always-on now, so the foreground service must keep running regardless of a
-        // send/pairing attempt being reset. It only ever stops in onCleared()/stopReceiving().
-        // Receiving itself stays on (it's always-on now) - this only clears an in-progress
-        // or stuck pairing/send attempt, not the "am I reachable at all" state.
+        releaseTransferWakeLock()
+        NotificationHelper.restoreIdleListening(appContext)
+        _session.value = SessionSnapshot()
     }
 
-    // ---------- Device file browsing (real MediaStore, no seeded data) ----------
+    fun dismissTerminalSession() {
+        if (_session.value.isTerminal) {
+            _session.update { it.copy(phase = SessionPhase.IDLE, statusMessage = null, direction = TransferDirection.NONE) }
+        }
+    }
 
-    /** Set once the fast categories have been loaded at least once this process - guards
-     *  [loadDeviceFiles] so revisiting the picker doesn't silently repeat the whole scan from
-     *  scratch every time; call with force=true (e.g. pull-to-refresh) to bypass this. */
-    private var hasLoadedDeviceFiles = false
-    val isLoadingApps = MutableStateFlow(false)
+    // ---- QR Pairing ----
+    fun refreshMyQrPayload(preferHighSpeed: Boolean = highSpeedMode.value) {
+        val ip = NetworkUtils.getLocalIpAddress()
+        val suffix = UUID.randomUUID().toString().replace("-", "").take(4).uppercase()
+        val networkName = "DIRECT-SP-$suffix"
+        val passphrase = UUID.randomUUID().toString().replace("-", "").take(12)
+        // Always show a valid same-Wi-Fi fallback code right away if we have a LAN IP
+        if (ip != null && myQrPayload.value == null) {
+            myQrPayload.value = QrPairing.buildPayload(thisDeviceName.value, ip, TRANSFER_PORT)
+        }
+        qrGroupState.value = QrGroupState.Creating
+        fastConnectStatus.value = "Preparing direct link…"
+        wifiDirect.createFastGroup(networkName, passphrase, preferHighSpeed = preferHighSpeed) { result ->
+            val currentIp = NetworkUtils.getLocalIpAddress() ?: ip
+            fastConnectStatus.value = result.message
+            when {
+                result.success && !result.networkName.isNullOrBlank() && !result.passphrase.isNullOrBlank() -> {
+                    myQrPayload.value = QrPairing.buildFastConnectPayload(
+                        thisDeviceName.value,
+                        currentIp ?: "192.168.49.1",
+                        TRANSFER_PORT,
+                        result.networkName,
+                        result.passphrase,
+                    )
+                    qrGroupState.value = QrGroupState.Ready(result.message, result.is5Ghz)
+                }
+                result.success && currentIp != null -> {
+                    myQrPayload.value = QrPairing.buildPayload(thisDeviceName.value, currentIp, TRANSFER_PORT)
+                    qrGroupState.value = QrGroupState.Fallback("Direct group ready — using local Wi-Fi code")
+                }
+                currentIp != null -> {
+                    myQrPayload.value = QrPairing.buildPayload(thisDeviceName.value, currentIp, TRANSFER_PORT)
+                    qrGroupState.value = QrGroupState.Fallback("${result.message} — using same-Wi-Fi fallback")
+                }
+                else -> {
+                    myQrPayload.value = null
+                    qrGroupState.value = QrGroupState.Failed(
+                        message = result.message,
+                        needsWifi = result.needsWifi,
+                        needsPermission = result.needsPermission,
+                    )
+                }
+            }
+        }
+    }
 
-    /**
-     * Loads device files in two stages instead of one big blocking scan, because profiling
-     * showed the "Apps" category is disproportionately expensive - it walks every stray .apk
-     * on every storage volume and parses each one's manifest via
-     * [android.content.pm.PackageManager.getPackageArchiveInfo], which can take real seconds
-     * on a device with more than a handful of loose APKs sitting in Downloads/chat-app media
-     * folders. Gating Photos/Videos/Audio/Documents behind that was the main reason the
-     * picker felt slow to open even though those four are each a single fast MediaStore query.
-     *
-     * Stage 1 (fast): Photos + Videos + Audio + Documents - clears and replaces the table, so
-     * [isLoadingFiles] flips off and the grid renders as soon as these four are back.
-     * Stage 2 (slow): Apps - appended afterward (REPLACE conflict strategy means this can't
-     * collide with stage 1's rows, which use different id prefixes) without blocking the UI
-     * the person is actually looking at.
-     */
+    fun applyScannedPayload(raw: String): Boolean {
+        val parsed = QrPairing.parsePayload(raw) ?: return false
+        targetName.value = parsed.deviceName
+        targetIp.value = parsed.ip
+        targetPort.value = parsed.port
+        targetSource.value = TargetSource.QR_PAIR
+        val transport = if (parsed.isFastConnect) TransportKind.QR_FAST else TransportKind.QR_LAN
+        _session.update {
+            it.copy(
+                phase = SessionPhase.CONNECTING_P2P,
+                peerName = parsed.deviceName,
+                peerIp = parsed.ip,
+                transport = transport,
+                statusMessage = "Pairing with ${parsed.deviceName}…",
+            )
+        }
+        if (parsed.isFastConnect && wifiDirect.isFastConnectSupported) {
+            pendingQrJoin = true
+            wifiDirect.joinFastGroup(parsed.fastConnectNetworkName!!, parsed.fastConnectPassphrase!!) { ok, message ->
+                fastConnectStatus.value = message
+                pendingQrJoin = false
+                if (ok) armConnectWatchdog()
+            }
+        }
+        return true
+    }
+
+    // ---- Handshake ----
+    private suspend fun requestLocalPinConfirm(
+        pin: String,
+        peerLabel: String,
+        isPullIntent: Boolean,
+        sessionId: String,
+    ): Boolean {
+        val deferred = CompletableDeferred<Boolean>()
+        pinDeferred = deferred
+        _session.update {
+            it.copy(
+                sessionId = sessionId,
+                phase = SessionPhase.HANDSHAKING,
+                peerName = peerLabel,
+                statusMessage = "Confirm code $pin with $peerLabel",
+            )
+        }
+        pinConfirmation.value = PendingPinConfirmation(pin, peerLabel, isIncoming = true, isPullIntent = isPullIntent)
+        val result = withTimeoutOrNull(HANDSHAKE_UI_TIMEOUT_MS) { deferred.await() } ?: false
+        pinConfirmation.value = null
+        pinDeferred = null
+        if (!result && _session.value.phase == SessionPhase.HANDSHAKING) {
+            _session.update { it.copy(phase = SessionPhase.IDLE, statusMessage = "Pairing declined") }
+        }
+        return result
+    }
+
+    private fun showWaitingForPeer(pin: String, peerLabel: String, isPullIntent: Boolean, sessionId: String) {
+        _session.update {
+            it.copy(
+                sessionId = sessionId,
+                phase = SessionPhase.HANDSHAKING,
+                peerName = peerLabel,
+                statusMessage = "Waiting for $peerLabel to confirm $pin…",
+            )
+        }
+        pinConfirmation.value = PendingPinConfirmation(pin, peerLabel, isIncoming = false, isPullIntent = isPullIntent)
+    }
+
+    private fun clearPinPrompt() {
+        pinConfirmation.value = null
+        activeHandshakeChannel = null
+    }
+
+    fun respondToPinConfirmation(accept: Boolean) {
+        pinDeferred?.complete(accept)
+    }
+
+    fun cancelPendingHandshake() {
+        runCatching { activeHandshakeChannel?.close() }
+        clearPinPrompt()
+        _session.update { it.copy(phase = SessionPhase.CANCELLED, statusMessage = "Handshake cancelled") }
+    }
+
+    // ---- Transfers ----
+    fun startReceiving() {
+        SparkTransferService.start(appContext)
+        fileReceiver.start { relPath, savedPath, size -> recordReceivedFile(relPath, savedPath, size) }
+    }
+
+    private fun handleIncomingPullRequest(
+        sessionId: String,
+        channel: SocketChannel,
+        verifyChecksum: Boolean,
+        allowResume: Boolean,
+    ) {
+        val (selected, fromBrowser, fromShareIntent) = runBlocking { resolveCurrentCart() }
+        val sendables = selected.map { SendableFile(Uri.parse(it.uri), it.name, it.sizeBytes) } +
+            fromBrowser + fromShareIntent
+        if (sendables.isEmpty()) {
+            runCatching { channel.close() }
+            return
+        }
+        SparkTransferService.start(appContext)
+        acquireTransferWakeLock()
+        try {
+            val ok = fileSender.pushOverAcceptedChannel(
+                sessionId = sessionId,
+                channel = channel,
+                files = sendables,
+                verifyChecksum = verifyChecksum,
+                allowResume = allowResume,
+            )
+            if (ok) runBlocking { recordSentHistory(selected, fromBrowser, fromShareIntent) }
+        } finally {
+            releaseTransferWakeLock()
+        }
+    }
+
+    fun startTransferSession(onComplete: (Boolean) -> Unit = {}) {
+        val ip = targetIp.value ?: return onComplete(false)
+        val sessionId = UUID.randomUUID().toString()
+        currentSessionIsPull.value = false
+        canRetryCurrentSession.value = true
+        sessionRegistry.markActive(sessionId)
+        SparkTransferService.start(appContext)
+        acquireTransferWakeLock()
+
+        _session.update {
+            it.copy(
+                sessionId = sessionId,
+                phase = SessionPhase.PREPARING,
+                direction = TransferDirection.SEND,
+                peerIp = ip,
+                canRetry = true,
+                statusMessage = "Starting secure handshake…",
+            )
+        }
+
+        transferJob?.cancel()
+        transferJob = viewModelScope.launch {
+            var success = false
+            try {
+                val (selected, fromBrowser, fromShareIntent) = resolveCurrentCart()
+                val sendables = selected.map { SendableFile(Uri.parse(it.uri), it.name, it.sizeBytes) } +
+                    fromBrowser + fromShareIntent
+                if (sendables.isEmpty()) {
+                    _session.update { it.copy(phase = SessionPhase.FAILED, statusMessage = "No files selected to send") }
+                    return@launch
+                }
+                val handshakeOk = performPinHandshake(
+                    hostIp = ip,
+                    port = targetPort.value,
+                    myDeviceName = thisDeviceName.value,
+                    isPull = false,
+                    sessionId = sessionId,
+                    onChannelReady = { ch -> activeHandshakeChannel = ch },
+                    onWaitingForPeer = { pin ->
+                        showWaitingForPeer(pin, targetName.value ?: "device", isPullIntent = false, sessionId = sessionId)
+                    },
+                )
+                clearPinPrompt()
+                if (!handshakeOk) {
+                    _session.update { it.copy(phase = SessionPhase.CANCELLED, statusMessage = "Pairing was declined or timed out") }
+                    return@launch
+                }
+                success = withContext(Dispatchers.IO) {
+                    fileSender.send(
+                        sessionId = sessionId,
+                        hostIp = ip,
+                        port = targetPort.value,
+                        files = sendables,
+                        options = currentTransferOptions(),
+                        onAttemptChanged = { attempt ->
+                            updateDiagnostics { it.copy(sessionId = sessionId, retryCount = attempt - 1) }
+                        },
+                    )
+                }
+                if (success) recordSentHistory(selected, fromBrowser, fromShareIntent)
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                sessionRegistry.cancel(sessionId)
+            } catch (t: Throwable) {
+                _session.update { it.copy(phase = SessionPhase.FAILED, statusMessage = t.message ?: "Transfer failed") }
+            } finally {
+                releaseTransferWakeLock()
+                transferJob = null
+                onComplete(success)
+            }
+        }
+    }
+
+    fun startPullSession(onComplete: (Boolean) -> Unit = {}) {
+        val ip = targetIp.value ?: return onComplete(false)
+        val sessionId = UUID.randomUUID().toString()
+        currentSessionIsPull.value = true
+        canRetryCurrentSession.value = true
+        sessionRegistry.markActive(sessionId)
+        SparkTransferService.start(appContext)
+        acquireTransferWakeLock()
+
+        _session.update {
+            it.copy(
+                sessionId = sessionId,
+                phase = SessionPhase.PREPARING,
+                direction = TransferDirection.RECEIVE,
+                peerIp = ip,
+                canRetry = true,
+                statusMessage = "Connecting to receive…",
+            )
+        }
+
+        transferJob?.cancel()
+        transferJob = viewModelScope.launch {
+            var success = false
+            try {
+                val handshakeOk = performPinHandshake(
+                    hostIp = ip,
+                    port = targetPort.value,
+                    myDeviceName = thisDeviceName.value,
+                    isPull = true,
+                    sessionId = sessionId,
+                    onChannelReady = { ch -> activeHandshakeChannel = ch },
+                    onWaitingForPeer = { pin ->
+                        showWaitingForPeer(pin, targetName.value ?: "device", isPullIntent = true, sessionId = sessionId)
+                    },
+                )
+                clearPinPrompt()
+                if (!handshakeOk) {
+                    _session.update { it.copy(phase = SessionPhase.CANCELLED, statusMessage = "Pairing was declined or timed out") }
+                    return@launch
+                }
+                success = withContext(Dispatchers.IO) {
+                    fileReceiver.pullFrom(
+                        sessionId = sessionId,
+                        hostIp = ip,
+                        port = targetPort.value,
+                        options = currentTransferOptions(),
+                        onAttemptChanged = { attempt ->
+                            updateDiagnostics { it.copy(sessionId = sessionId, retryCount = attempt - 1) }
+                        },
+                        onFileReceived = { relPath, savedPath, size ->
+                            recordReceivedFile(relPath, savedPath, size)
+                        },
+                    )
+                }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                sessionRegistry.cancel(sessionId)
+            } catch (t: Throwable) {
+                _session.update { it.copy(phase = SessionPhase.FAILED, statusMessage = t.message ?: "Receive failed") }
+            } finally {
+                releaseTransferWakeLock()
+                transferJob = null
+                onComplete(success)
+            }
+        }
+    }
+
+    fun cancelTransferSession() {
+        val activeId = _session.value.sessionId.takeIf { it.isNotBlank() }
+        if (activeId != null) sessionRegistry.cancel(activeId) else sessionRegistry.cancelAll()
+        transferJob?.cancel()
+        transferJob = null
+        fileReceiver.disconnectSession(activeId)
+        clearPinPrompt()
+        releaseTransferWakeLock()
+        NotificationHelper.restoreIdleListening(appContext)
+        _session.update { it.copy(phase = SessionPhase.CANCELLED, statusMessage = "Transfer cancelled") }
+    }
+
+    // ---- File catalog & browsing ----
     fun loadDeviceFiles(force: Boolean = false) {
         if (hasLoadedDeviceFiles && !force) return
         hasLoadedDeviceFiles = true
         viewModelScope.launch {
             isLoadingFiles.value = true
-            val fastFiles = withContext(Dispatchers.IO) {
-                DeviceFiles.queryPhotos(appContext) +
-                    DeviceFiles.queryVideos(appContext) +
-                    DeviceFiles.queryAudio(appContext) +
-                    DeviceFiles.queryDocuments(appContext)
-            }
-            dao.clearAllFiles()
-            if (fastFiles.isNotEmpty()) dao.insertAllFiles(fastFiles)
+            repository.refreshFastMedia()
             isLoadingFiles.value = false
-
             isLoadingApps.value = true
-            val apps = withContext(Dispatchers.IO) { DeviceFiles.queryApps(appContext) }
-            if (apps.isNotEmpty()) dao.insertAllFiles(apps)
+            repository.refreshApps()
             isLoadingApps.value = false
         }
     }
 
-    /** Kicked off once at process start (see init{}) so the picker already has data by the
-     *  time the person opens it, rather than starting the scan only once they get there.
-     *  Only runs if media permissions are already granted - a first-ever launch with no
-     *  permissions yet still falls back to the picker's own load-on-permission-grant. */
     private fun prefetchDeviceFilesIfPermitted() {
-        val hasMediaAccess = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+        val granted = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
             listOf(
                 android.Manifest.permission.READ_MEDIA_IMAGES,
                 android.Manifest.permission.READ_MEDIA_VIDEO,
-                android.Manifest.permission.READ_MEDIA_AUDIO
-            ).any {
-                androidx.core.content.ContextCompat.checkSelfPermission(appContext, it) == android.content.pm.PackageManager.PERMISSION_GRANTED
-            }
+                android.Manifest.permission.READ_MEDIA_AUDIO,
+            ).any { ContextCompat.checkSelfPermission(appContext, it) == android.content.pm.PackageManager.PERMISSION_GRANTED }
         } else {
-            androidx.core.content.ContextCompat.checkSelfPermission(appContext, android.Manifest.permission.READ_EXTERNAL_STORAGE) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            ContextCompat.checkSelfPermission(appContext, android.Manifest.permission.READ_EXTERNAL_STORAGE) == android.content.pm.PackageManager.PERMISSION_GRANTED
         }
-        if (hasMediaAccess) loadDeviceFiles()
+        if (granted) loadDeviceFiles()
     }
 
     fun toggleFileSelection(fileId: String, currentSelected: Boolean) {
-        viewModelScope.launch { dao.updateFileSelection(fileId, !currentSelected) }
+        viewModelScope.launch { repository.toggleSelection(fileId, !currentSelected) }
     }
 
-    /** Backs the picker's "Select all" / "Select none" action for whichever category tab is
-     *  currently open. */
     fun setCategorySelection(category: String, selected: Boolean) {
-        viewModelScope.launch { dao.setCategorySelection(category, selected) }
-    }
-
-    // ---------- Update checking (manual only - see Settings "Check for Updates") ----------
-
-    val updateInfo = MutableStateFlow<UpdateInfo?>(null)
-    val isCheckingUpdate = MutableStateFlow(false)
-    /** Distinguishes "haven't checked yet" from "checked, already up to date" so Settings can
-     *  show a plain "Check for Updates" button versus a "You're up to date" confirmation. */
-    val hasCheckedUpdate = MutableStateFlow(false)
-
-    /**
-     * Manual only, on purpose - this app's whole pitch is working fully offline, so it
-     * shouldn't silently phone home to GitHub on every launch. A person taps "Check for
-     * Updates" in Settings when they actually want to know; nothing happens otherwise.
-     */
-    fun checkForUpdate() {
-        if (isCheckingUpdate.value) return
-        viewModelScope.launch {
-            isCheckingUpdate.value = true
-            val currentVersion = try {
-                appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName ?: "0"
-            } catch (_: Exception) {
-                "0"
-            }
-            updateInfo.value = UpdateChecker.checkForUpdate(currentVersion)
-            hasCheckedUpdate.value = true
-            isCheckingUpdate.value = false
-        }
+        viewModelScope.launch { repository.setCategorySelection(category, selected) }
     }
 
     fun clearSelections() {
-        viewModelScope.launch { dao.clearAllSelections() }
+        viewModelScope.launch { repository.clearSelections() }
     }
 
-    // ---------- Full-device folder browser ----------
+    fun clearAllPendingCart() {
+        viewModelScope.launch { repository.clearSelections() }
+        clearBrowseSelection()
+        pendingSharedFiles.value = emptyList()
+    }
 
-    /** Enter a top-level storage root (shown when [browsePathStack] is empty). */
+    fun setPendingSharedFiles(files: List<SendableFile>) {
+        pendingSharedFiles.value = files
+    }
+
     fun browseIntoRoot(root: StorageRoot) {
         browsePathStack.value = listOf(root.path)
         loadBrowseEntries(root.path)
     }
 
-    /** Descend into a folder row from the current listing. */
     fun browseInto(node: LocalFileNode) {
         if (!node.isDirectory) return
         browsePathStack.value = browsePathStack.value + node.path
         loadBrowseEntries(node.path)
     }
 
-    /** Goes up one level; true if it was able to (false = caller should leave the screen). */
     fun browseUp(): Boolean {
         val stack = browsePathStack.value
         if (stack.isEmpty()) return false
         val next = stack.dropLast(1)
         browsePathStack.value = next
-        if (next.isEmpty()) {
-            browseEntries.value = emptyList()
-        } else {
-            loadBrowseEntries(next.last())
-        }
+        if (next.isEmpty()) browseEntries.value = emptyList() else loadBrowseEntries(next.last())
         return true
     }
 
-    /** Jumps directly to an ancestor level from a breadcrumb tap, instead of popping one
-     *  level at a time - depth 0 is the storage-root list, depth 1 is the first folder in,
-     *  and so on. A no-op if already at that depth. */
     fun browseJumpTo(depth: Int) {
         val stack = browsePathStack.value
         if (depth < 0 || depth >= stack.size) return
@@ -596,19 +985,17 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleBrowseFile(path: String) {
-        val current = browseSelectedFiles.value
-        browseSelectedFiles.value = if (path in current) current - path else current + path
+        val cur = browseSelectedFiles.value
+        browseSelectedFiles.value = if (path in cur) cur - path else cur + path
         refreshBrowseSelectionSummary()
     }
 
     fun toggleBrowseFolder(path: String) {
-        val current = browseSelectedFolders.value
-        browseSelectedFolders.value = if (path in current) current - path else current + path
+        val cur = browseSelectedFolders.value
+        browseSelectedFolders.value = if (path in cur) cur - path else cur + path
         refreshBrowseSelectionSummary()
     }
 
-    /** Select or deselect everything in the folder currently being browsed - backs the folder
-     *  browser's "Select all" action. */
     fun setBrowseSelectionForCurrentFolder(selected: Boolean) {
         val entries = browseEntries.value
         if (selected) {
@@ -632,21 +1019,20 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         val files = browseSelectedFiles.value
         val folders = browseSelectedFolders.value
         viewModelScope.launch {
-            val (count, bytes) = withContext(Dispatchers.IO) {
-                var totalCount = files.size
-                var totalBytes = files.sumOf { File(it).length() }
-                folders.forEach { folderPath ->
-                    val (fCount, fBytes) = LocalFileSystem.folderSummary(folderPath)
-                    totalCount += fCount
-                    totalBytes += fBytes
+            val summary = withContext(Dispatchers.IO) {
+                var count = files.size
+                var bytes = files.sumOf { File(it).length() }
+                folders.forEach { folder ->
+                    val (fc, fb) = LocalFileSystem.folderSummary(folder)
+                    count += fc
+                    bytes += fb
                 }
-                totalCount to totalBytes
+                count to bytes
             }
-            browseSelectionSummary.value = count to bytes
+            browseSelectionSummary.value = summary
         }
     }
 
-    /** Resolves the current browse selection (files + whole folders) into sendable items. */
     private suspend fun resolveBrowseSendables(): List<SendableFile> = withContext(Dispatchers.IO) {
         val fromFiles = browseSelectedFiles.value.map { path ->
             val f = File(path)
@@ -663,269 +1049,118 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         fromFiles + fromFolders
     }
 
-    // ---------- Wi-Fi Direct: Send flow, primary "nearby devices" option ----------
+    private suspend fun resolveCurrentCart(): Triple<List<FileItemEntity>, List<SendableFile>, List<SendableFile>> =
+        Triple(allFiles.value.filter { it.isSelected }, resolveBrowseSendables(), pendingSharedFiles.value)
 
-    /** Also re-fetches this device's own Wi-Fi Direct address before scanning - [startPeerDiscovery]
-     *  is the point where discovery permissions are confirmed granted (called from Send's
-     *  LaunchedEffect once accompanist reports allPermissionsGranted), which is usually well
-     *  *after* [wifiDirect] already ran its one-shot address fetch at ViewModel init - before
-     *  permission existed. Without this, the address broadcast over BLE for the rest of the
-     *  session could be stuck on Android's anonymized placeholder from that early, permission-less
-     *  read, silently breaking the BLE fast-connect path for anyone who receives it. */
-    fun startPeerDiscovery() {
-        wifiDirect.refreshOwnDeviceInfo()
-        wifiDirect.startDiscovery()
-    }
-    fun stopPeerDiscovery() = wifiDirect.stopDiscovery()
-
-    fun connectToPeer(device: WifiP2pDevice, onStatus: (String) -> Unit) {
-        targetName.value = device.deviceName
-        pendingConnectDevice = device
-        wifiDirect.connect(device) { ok, message ->
-            onStatus(message)
-            if (ok) armConnectWatchdog()
-        }
-    }
-
-    /** How long a connect attempt is allowed to sit unresolved before this gives up on it -
-     *  Wi-Fi Direct's own negotiation timeout can otherwise leave the UI showing
-     *  "Connecting..." indefinitely with no way out short of force-closing the app. */
-    private val CONNECT_WATCHDOG_MS = 15_000L
-    private var connectWatchdogJob: kotlinx.coroutines.Job? = null
-
-    /** Surfaced by Send when [armConnectWatchdog] gives up on a stuck attempt - a distinct
-     *  signal from [wifiDirectError] since this is "we waited and it never resolved," not an
-     *  immediate API-level failure. */
-    val connectTimeoutMessage = MutableStateFlow<String?>(null)
-
-    private fun armConnectWatchdog() {
-        connectWatchdogJob?.cancel()
-        connectTimeoutMessage.value = null
-        connectWatchdogJob = viewModelScope.launch {
-            kotlinx.coroutines.delay(CONNECT_WATCHDOG_MS)
-            if (targetSource.value != TargetSource.WIFI_DIRECT) {
-                wifiDirect.disconnect()
-                pendingConnectDevice = null
-                connectTimeoutMessage.value = "Connection timed out. Move closer and try again."
-            }
-        }
-    }
-
-    /** Devices this app has successfully connected to before, newest first - lets Send pin
-     *  a familiar device above the plain discovery list instead of it appearing anonymously
-     *  wherever discovery happens to rank it. */
-    private val _recentDevices = MutableStateFlow(com.willyshare.willykez.util.RecentDevicesStore.load(appContext))
-    val recentDevices: StateFlow<List<com.willyshare.willykez.util.RecentDevicesStore.RecentDevice>> = _recentDevices.asStateFlow()
-    private var pendingConnectDevice: WifiP2pDevice? = null
-
-    /** Called from Send's recent-devices list or Settings' trusted-devices row. */
-    fun setDeviceTrusted(address: String, trusted: Boolean) {
-        com.willyshare.willykez.util.RecentDevicesStore.setTrusted(appContext, address, trusted)
-        _recentDevices.value = com.willyshare.willykez.util.RecentDevicesStore.load(appContext)
-    }
-
-    // ---------- QR pairing (Xender-style alternate option) ----------
-
-    /** Called on the Receive screen: builds this device's own pairing QR content. */
-    fun refreshMyQrPayload() {
-        val ip = NetworkUtils.getLocalIpAddress()
-        val suffix = UUID.randomUUID().toString().take(4).uppercase()
-        val networkName = "DIRECT-sk-SharingPlus$suffix"
-        val passphrase = UUID.randomUUID().toString().replace("-", "").take(12)
-        // Wi-Fi Direct group creation works on every Android version via the plain
-        // (non-band-forced) overload - it's the reliable primary path now, not gated
-        // behind "High-speed Mode" or an existing shared Wi-Fi network. The old code only
-        // fell back to sharing this device's regular Wi-Fi IP, which is null for anyone
-        // who isn't already on a router (i.e. most people who actually need this app).
-        wifiDirect.createFastGroup(networkName, passphrase, preferHighSpeed = highSpeedMode.value) { success, message ->
-            fastConnectStatus.value = message
-            myQrPayload.value = when {
-                success -> QrPairing.buildFastConnectPayload(
-                    wifiDirect.thisDeviceName.value, ip ?: "0.0.0.0", TRANSFER_PORT, networkName, passphrase
+    // ---- History & Trust ----
+    private suspend fun recordSentHistory(
+        selected: List<FileItemEntity>,
+        fromBrowser: List<SendableFile>,
+        fromShareIntent: List<SendableFile>,
+    ) {
+        val peer = targetName.value ?: _session.value.peerName ?: "Nearby device"
+        selected.forEach { f ->
+            repository.recordTransfer(
+                TransferEntity(
+                    id = UUID.randomUUID().toString(),
+                    fileName = f.name,
+                    category = mapPickerCategory(f.category),
+                    sizeBytes = f.sizeBytes,
+                    timestamp = System.currentTimeMillis(),
+                    deviceName = peer,
+                    isSend = true,
+                    status = "COMPLETED",
+                    sourceUri = f.uri,
                 )
-                ip != null -> QrPairing.buildPayload(wifiDirect.thisDeviceName.value, ip, TRANSFER_PORT)
-                else -> null
-            }
+            )
         }
-    }
-
-    fun setHighSpeedMode(enabled: Boolean) {
-        if (highSpeedMode.value == enabled) return
-        highSpeedMode.value = enabled
-        // The group itself stays up either way now - only the band preference changes -
-        // so just recreate it with the new preference instead of tearing pairing down.
-        refreshMyQrPayload()
-    }
-
-    /** Called on the Send screen after a successful QR scan of another device's code. */
-    fun applyScannedPayload(raw: String): Boolean {
-        val parsed = QrPairing.parsePayload(raw) ?: return false
-        targetName.value = parsed.deviceName
-        // Always set the LAN ip/port bundled in the QR first. If this is a high-speed
-        // (Wi-Fi Direct Fast Connect) code, the connectionInfo collector in init{}
-        // will overwrite targetIp with the P2P group owner's address - the 5GHz link -
-        // once the join below succeeds; on failure we simply keep using this LAN address.
-        targetIp.value = parsed.ip
-        targetPort.value = parsed.port
-        targetSource.value = TargetSource.QR_PAIR
-        if (parsed.isFastConnect && wifiDirect.isFastConnectSupported) {
-            pendingQrJoin = true
-            wifiDirect.joinFastGroup(parsed.fastConnectNetworkName!!, parsed.fastConnectPassphrase!!) { ok, message ->
-                fastConnectStatus.value = message
-                pendingQrJoin = false
-                // Parity with connectToPeer/connectToBleDevice: without this, a join that gets
-                // accepted but then never actually completes (connectionInfo.groupFormed never
-                // arrives) left QR fast-connect as the one path with no recovery - the person
-                // stuck on "Connecting..." forever with no timeout to fall back on.
-                if (ok) armConnectWatchdog()
-            }
+        (fromBrowser + fromShareIntent).forEach { f ->
+            repository.recordTransfer(
+                TransferEntity(
+                    id = UUID.randomUUID().toString(),
+                    fileName = f.name,
+                    category = categoryForFile(f.name),
+                    sizeBytes = f.sizeBytes,
+                    timestamp = System.currentTimeMillis(),
+                    deviceName = peer,
+                    isSend = true,
+                    status = "COMPLETED",
+                    sourceUri = f.uri.toString(),
+                )
+            )
         }
-        return true
+        repository.clearSelections()
+        clearBrowseSelection()
+        pendingSharedFiles.value = emptyList()
     }
 
-    fun clearTarget() {
-        targetIp.value = null
-        targetName.value = null
-        targetSource.value = TargetSource.NONE
-        wifiDirect.disconnect()
-    }
-
-    // ---------- Receiving files ----------
-
-    // ---------- Stage 4: pre-transfer match-code confirmation ----------
-
-    /** One pending prompt at a time. [isIncoming] drives which UI PinConfirmationOverlay shows:
-     *  - true  = someone connected TO us (we're the acceptor) - ACTIVE prompt, Confirm/Decline,
-     *            exactly like Quick Share's "Elia's phone wants to share a file, PIN 1639" gate.
-     *  - false = we dialed out (we're the dialer) - PASSIVE display only, since we already
-     *            deliberately chose this target; just shows the code + "Waiting..." + Cancel,
-     *            matching Quick Share's own sender-side screen in the reference screenshot. */
-    data class PendingPinConfirmation(
-        val pin: String,
-        val peerLabel: String,
-        val isIncoming: Boolean,
-        val isPullIntent: Boolean
-    )
-
-    val pinConfirmation = MutableStateFlow<PendingPinConfirmation?>(null)
-    private var pinDeferred: kotlinx.coroutines.CompletableDeferred<Boolean>? = null
-    private var activeHandshakeChannel: SocketChannel? = null
-
-    /** Acceptor side only: surfaces the ACTIVE overlay and suspends until the local user taps
-     *  Confirm/Decline, or [HANDSHAKE_UI_TIMEOUT_MS] passes with no answer (auto-decline -
-     *  never leave a stale prompt blocking a socket thread forever). */
-    private suspend fun requestLocalPinConfirm(pin: String, peerLabel: String, isPullIntent: Boolean): Boolean {
-        val deferred = kotlinx.coroutines.CompletableDeferred<Boolean>()
-        pinDeferred = deferred
-        pinConfirmation.value = PendingPinConfirmation(pin, peerLabel, isIncoming = true, isPullIntent = isPullIntent)
-        val result = kotlinx.coroutines.withTimeoutOrNull(HANDSHAKE_UI_TIMEOUT_MS) { deferred.await() } ?: false
-        pinConfirmation.value = null
-        pinDeferred = null
-        return result
-    }
-
-    /** Dialer side only: just shows the code passively - no gate, since dialing out already
-     *  was this device's own affirmative action (picking a peer, or scanning their QR). */
-    private fun showWaitingForPeer(pin: String, peerLabel: String, isPullIntent: Boolean) {
-        pinConfirmation.value = PendingPinConfirmation(pin, peerLabel, isIncoming = false, isPullIntent = isPullIntent)
-    }
-
-    private fun clearPinPrompt() {
-        pinConfirmation.value = null
-        activeHandshakeChannel = null
-    }
-
-    /** Called from PinConfirmationOverlay's Confirm/Decline buttons (acceptor side only). */
-    fun respondToPinConfirmation(accept: Boolean) {
-        pinDeferred?.complete(accept)
-    }
-
-    /** Called from PinConfirmationOverlay's Cancel button (dialer side only, while passively
-     *  waiting). Closing the channel makes the blocking read in performPinHandshake fail
-     *  immediately instead of sitting there until the full handshake timeout. */
-    fun cancelPendingHandshake() {
-        try { activeHandshakeChannel?.close() } catch (_: Exception) {}
-        clearPinPrompt()
-    }
-
-    fun startReceiving() {
-        SparkTransferService.start(appContext)
-        fileReceiver.start { originalRelPath, savedPath, size -> recordReceivedFile(originalRelPath, savedPath, size) }
-    }
-
-    fun stopReceiving() {
-        fileReceiver.stop()
-        SparkTransferService.stopIfIdle(appContext)
-    }
-
-    private fun displayNameFromSavedPath(savedPath: String): String =
-        if (savedPath.startsWith("content://")) {
+    private fun recordReceivedFile(originalRelPath: String, savedPath: String, size: Long) {
+        val fileName = if (savedPath.startsWith("content://")) {
             Uri.parse(savedPath).lastPathSegment?.substringAfterLast('/') ?: "received_file"
-        } else {
-            File(savedPath).name
+        } else File(savedPath).name
+        val originalName = originalRelPath.substringAfterLast('/')
+        if (fileName != originalName) {
+            renamedFileNotice.value = "Saved as \"$fileName\" (\"$originalName\" already existed)"
         }
+        val peer = targetName.value ?: _session.value.peerName ?: "Nearby device"
+        viewModelScope.launch {
+            repository.recordTransfer(
+                TransferEntity(
+                    id = UUID.randomUUID().toString(),
+                    fileName = fileName,
+                    category = categoryForFile(fileName),
+                    sizeBytes = size,
+                    timestamp = System.currentTimeMillis(),
+                    deviceName = peer,
+                    isSend = false,
+                    status = "COMPLETED",
+                    savedPath = savedPath,
+                )
+            )
+        }
+        NotificationHelper.notifyFileReceived(appContext, fileName)
+    }
 
-    // ---------- Sending files ----------
+    fun setDeviceTrusted(address: String, trusted: Boolean) {
+        RecentDevicesStore.setTrusted(appContext, address, trusted)
+        _recentDevices.value = RecentDevicesStore.load(appContext)
+    }
 
-    /** The in-flight send coroutine, if any - kept so [cancelTransferSession] can actually stop it. */
-    private var transferJob: kotlinx.coroutines.Job? = null
-    /** True for the duration of a QR Fast Connect join attempt (applyScannedPayload to its
-     *  own completion callback). Needed because the connectionInfo collector's Client
-     *  branch unconditionally overwrites targetSource to WIFI_DIRECT the moment ANY group
-     *  forms - including one this device joined via a scanned QR - so targetSource itself
-     *  can't be used there to tell a QR join apart from a peer-list connect. Without this,
-     *  the auto-pull fix below would race ScanQrDialog's own startPullSession() call
-     *  and fire a second, duplicate pull attempt at the same target. */
-    private var pendingQrJoin = false
+    fun deleteTransfer(transfer: TransferEntity) {
+        viewModelScope.launch { repository.deleteTransfer(transfer) }
+    }
 
-    /**
-     * No foreground service, on its own, guarantees the CPU stays awake between network I/O
-     * bursts on every OEM skin - some are aggressive enough to let the radio/CPU nap between
-     * packets even with a foreground service running, which shows up as a transfer that
-     * stalls or crawls once the screen turns off. A partial wake lock held only for the
-     * duration of an actual active transfer (never while just idly listening) closes that
-     * gap without the battery cost of holding one for the app's entire always-on-receiving
-     * lifetime. The 10-minute timeout is a safety cap, not the expected duration - if a
-     * transfer is still running past that, [acquireTransferWakeLock] is called again
-     * wherever it's still needed, and if release is ever missed due to a bug, this timeout
-     * guarantees it can't drain the battery indefinitely.
-     */
-    private var transferWakeLock: android.os.PowerManager.WakeLock? = null
+    fun clearAllHistory() {
+        viewModelScope.launch { repository.clearHistory() }
+    }
 
+    fun checkForUpdate() {
+        if (isCheckingUpdate.value) return
+        viewModelScope.launch {
+            isCheckingUpdate.value = true
+            val currentVersion = runCatching {
+                appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName ?: "0"
+            }.getOrDefault("0")
+            updateInfo.value = UpdateChecker.checkForUpdate(currentVersion)
+            hasCheckedUpdate.value = true
+            isCheckingUpdate.value = false
+        }
+    }
+
+    // ---- WakeLock ----
     private fun acquireTransferWakeLock() {
-        try {
+        runCatching {
             if (transferWakeLock?.isHeld == true) return
-            val pm = appContext.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager ?: return
-            transferWakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "SharingPlus:activeTransfer")
-            transferWakeLock?.acquire(10 * 60 * 1000L)
-        } catch (_: Exception) {
-            // Never let wake lock bookkeeping itself take down a transfer.
+            val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            transferWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SharingPlus:activeTransfer")
+            transferWakeLock?.acquire(15 * 60 * 1000L)
         }
     }
 
     private fun releaseTransferWakeLock() {
-        try {
-            transferWakeLock?.let { if (it.isHeld) it.release() }
-        } catch (_: Exception) {
-        }
+        runCatching { transferWakeLock?.let { if (it.isHeld) it.release() } }
     }
 
-    /** The full pending cart right now, from every source (MediaStore picks, folder browser,
-     *  and files handed in via another app's share sheet) - used by both the normal push
-     *  flow ([startTransferSession]) and the pull-response flow ([handleIncomingPullRequest]). */
-    private suspend fun resolveCurrentCart(): Triple<List<FileItemEntity>, List<SendableFile>, List<SendableFile>> {
-        val selected = allFiles.value.filter { it.isSelected }
-        val fromBrowser = resolveBrowseSendables()
-        val fromShareIntent = pendingSharedFiles.value
-        return Triple(selected, fromBrowser, fromShareIntent)
-    }
-
-    /** [FileItemEntity.category] uses plural on-device-browser labels ("Photos", "Videos",
-     *  "Documents", "Apps", "Audio"); [TransferEntity.category] uses the singular vocabulary
-     *  [categoryForFile] also produces ("PHOTO", "VIDEO", "DOC", "APP", "AUDIO", "ARCHIVE") -
-     *  a plain `.uppercase()` only happens to matches for Audio, so every sent Photo/Video/
-     *  Document/App was being logged under the wrong category and silently missing both its
-     *  icon and (now) its thumbnail in History. */
     private fun mapPickerCategory(category: String): String = when (category) {
         "Photos" -> "PHOTO"
         "Videos" -> "VIDEO"
@@ -935,274 +1170,22 @@ class PulseViewModel(application: Application) : AndroidViewModel(application) {
         else -> category.uppercase()
     }
 
-    /** Shared by both send paths: writes history rows for a completed send and clears the cart. */
-    private suspend fun recordSentHistory(selected: List<FileItemEntity>, fromBrowser: List<SendableFile>, fromShareIntent: List<SendableFile>) {
-        selected.forEach { f ->
-            dao.insertTransfer(
-                TransferEntity(
-                    id = UUID.randomUUID().toString(),
-                    fileName = f.name,
-                    category = mapPickerCategory(f.category),
-                    sizeBytes = f.sizeBytes,
-                    timestamp = System.currentTimeMillis(),
-                    deviceName = targetName.value ?: "Nearby device",
-                    isSend = true,
-                    status = "COMPLETED",
-                    sourceUri = f.uri
-                )
-            )
-        }
-        (fromBrowser + fromShareIntent).forEach { f ->
-            dao.insertTransfer(
-                TransferEntity(
-                    id = UUID.randomUUID().toString(),
-                    fileName = f.name,
-                    category = categoryForFile(f.name),
-                    sizeBytes = f.sizeBytes,
-                    timestamp = System.currentTimeMillis(),
-                    deviceName = targetName.value ?: "Nearby device",
-                    isSend = true,
-                    status = "COMPLETED",
-                    sourceUri = f.uri.toString()
-                )
-            )
-        }
-        dao.clearAllSelections()
-        clearBrowseSelection()
-        pendingSharedFiles.value = emptyList()
-    }
-
-    /**
-     * Fires when someone scans this device's QR and connects to *pull* the queued cart,
-     * instead of the traditional flow where this device dials out and pushes. Runs
-     * synchronously on [FileReceiveServer]'s own background pool thread (see the
-     * onPullRequested doc comment on that class) - blocking here is fine, the same way the
-     * rest of this file's raw socket I/O already blocks its own worker threads.
-     *
-     * Reuses the existing [fileSender] instance, so its progress flows into the same
-     * [sendProgress] that TransferringScreen already displays - no separate UI path needed.
-     *
-     * Known limitation: unlike [startTransferSession], this isn't tracked via [transferJob],
-     * so [cancelTransferSession] can't currently interrupt an in-flight pull-triggered push.
-     * Cancelling would need a cooperative check inside FileSenderClient's write loop, which
-     * is a larger change than this pass covers.
-     */
-    private fun handleIncomingPullRequest(channel: SocketChannel) {
-        val (selected, fromBrowser, fromShareIntent) = kotlinx.coroutines.runBlocking { resolveCurrentCart() }
-        val fromMediaStore = selected.map { SendableFile(Uri.parse(it.uri), it.name, it.sizeBytes) }
-        val sendables = fromMediaStore + fromBrowser + fromShareIntent
-        if (sendables.isEmpty()) {
-            try { channel.close() } catch (_: Exception) {}
-            return
-        }
-        SparkTransferService.start(appContext)
-        acquireTransferWakeLock()
-        try {
-            val success = fileSender.pushOverAcceptedChannel(channel, sendables)
-            if (success) {
-                kotlinx.coroutines.runBlocking { recordSentHistory(selected, fromBrowser, fromShareIntent) }
-            }
-        } finally {
-            releaseTransferWakeLock()
-        }
-    }
-
-    /**
-     * Called after successfully scanning another device's QR: connects out to them and
-     * *pulls* their queued cart, the mirror image of [startTransferSession]. Progress flows
-     * into [receiveProgress] exactly like an ordinary incoming transfer, so ReceiveScreen's
-     * existing UI needs no special-casing for this path.
-     */
-    fun startPullSession(onComplete: (Boolean) -> Unit) {
-        val ip = targetIp.value
-        if (ip == null) {
-            onComplete(false)
-            return
-        }
-        currentSessionIsPull.value = true
-        canRetryCurrentSession.value = true
-        SparkTransferService.start(appContext)
-        acquireTransferWakeLock()
-        transferJob = viewModelScope.launch {
-            var success = false
-            try {
-                val handshakeOk = performPinHandshake(
-                    ip, targetPort.value, wifiDirect.thisDeviceName.value, isPull = true,
-                    onChannelReady = { ch -> activeHandshakeChannel = ch },
-                    onWaitingForPeer = { pin -> showWaitingForPeer(pin, targetName.value ?: "device", isPullIntent = true) }
-                )
-                clearPinPrompt()
-                success = handshakeOk && withContext(Dispatchers.IO) {
-                    fileReceiver.pullFrom(ip, targetPort.value) { originalRelPath, savedPath, size ->
-                        recordReceivedFile(originalRelPath, savedPath, size)
-                    }
-                }
-            } catch (_: kotlinx.coroutines.CancellationException) {
-                // User hit Cancel - not an error, just stop quietly.
-            } catch (t: Throwable) {
-                success = false
-            } finally {
-                releaseTransferWakeLock()
-                transferJob = null
-                onComplete(success)
-            }
-        }
-    }
-
-    /** Shared by [startReceiving]'s always-on listener and [startPullSession] - records one
-     *  received file into history and notifies, regardless of which path brought it in.
-     *  [originalRelPath] is what the sender called it; when SafFileWriter/uniquePlainFile had
-     *  to rename it to dodge a collision (a file with that name already existed here), the two
-     *  basenames differ - that used to be entirely invisible, the person would just find a
-     *  file named "IMG_2984 (1).jpg" with no indication it wasn't actually named that. */
-    private fun recordReceivedFile(originalRelPath: String, savedPath: String, size: Long) {
-        val fileName = displayNameFromSavedPath(savedPath)
-        val originalName = originalRelPath.substringAfterLast('/')
-        if (fileName != originalName) {
-            renamedFileNotice.value = "Saved as \u201c$fileName\u201d (\u201c$originalName\u201d already existed)"
-        }
-        viewModelScope.launch {
-            dao.insertTransfer(
-                TransferEntity(
-                    id = UUID.randomUUID().toString(),
-                    fileName = fileName,
-                    category = categoryForFile(fileName),
-                    sizeBytes = size,
-                    timestamp = System.currentTimeMillis(),
-                    deviceName = targetName.value ?: "Nearby device",
-                    isSend = false,
-                    status = "COMPLETED",
-                    savedPath = savedPath
-                )
-            )
-        }
-        NotificationHelper.notifyFileReceived(appContext, fileName)
-    }
-
-    /** Transient - set when [recordReceivedFile] detects a rename, read once and cleared by
-     *  whichever screen is showing (see Transferring/Receive's LaunchedEffect). Deliberately
-     *  not persisted into Room: the renamed filename itself already lives on permanently in
-     *  history (TransferEntity.fileName), this is only the one-time "heads up, that happened"
-     *  moment, and adding a persisted column would mean another destructive schema migration -
-     *  see PulseDatabase's version-5 comment for why that's not free. */
-    val renamedFileNotice = MutableStateFlow<String?>(null)
-
-    fun startTransferSession(onComplete: (Boolean) -> Unit) {
-        val ip = targetIp.value
-        if (ip == null) {
-            onComplete(false)
-            return
-        }
-        currentSessionIsPull.value = false
-        canRetryCurrentSession.value = true
-        SparkTransferService.start(appContext)
-        acquireTransferWakeLock()
-        transferJob = viewModelScope.launch {
-            // Wrapped end-to-end: any unexpected exception here (a bad URI, a database
-            // hiccup, a socket dying mid-write) must never crash the app - it should just
-            // surface as a failed transfer with an error message on screen.
-            var success = false
-            try {
-                val (selected, fromBrowser, fromShareIntent) = resolveCurrentCart()
-                val fromMediaStore = selected.map { SendableFile(Uri.parse(it.uri), it.name, it.sizeBytes) }
-                val sendables = fromMediaStore + fromBrowser + fromShareIntent
-                val handshakeOk = performPinHandshake(
-                    ip, targetPort.value, wifiDirect.thisDeviceName.value, isPull = false,
-                    onChannelReady = { ch -> activeHandshakeChannel = ch },
-                    onWaitingForPeer = { pin -> showWaitingForPeer(pin, targetName.value ?: "device", isPullIntent = false) }
-                )
-                clearPinPrompt()
-                success = handshakeOk && withContext(Dispatchers.IO) {
-                    fileSender.send(ip, sendables)
-                }
-                if (success) {
-                    recordSentHistory(selected, fromBrowser, fromShareIntent)
-                }
-            } catch (_: kotlinx.coroutines.CancellationException) {
-                // User hit Cancel - not an error, just stop quietly.
-            } catch (t: Throwable) {
-                success = false
-            } finally {
-                // Deliberately not stopping the service here - it's the same always-on
-                // foreground service keeping receiving alive; a finished/failed send must
-                // not tear that down.
-                releaseTransferWakeLock()
-                transferJob = null
-                onComplete(success)
-            }
-        }
-    }
-
-    /** Called from the Cancel action on the transferring screen: actually stops the send instead of just navigating away. */
-    fun cancelTransferSession() {
-        transferJob?.cancel()
-        transferJob = null
-        releaseTransferWakeLock()
-        // transferJob is only ever set for the two paths this device itself initiated
-        // (startTransferSession/startPullSession) - a passive receive (someone else connected
-        // and pushed to us) never touches it, so without this line Cancel silently did nothing
-        // for that case despite appearing on the same screen with the same button.
-        fileReceiver.disconnectCurrent()
-        // Not stopping the service - same reasoning as above, receiving stays up.
-    }
-
-    // ---------- Files shared into Sharing Plus from another app (Gallery, Files, etc.) ----------
-
-    /** Files handed to us via ACTION_SEND / ACTION_SEND_MULTIPLE from another app, awaiting a pick target. */
-    val pendingSharedFiles = MutableStateFlow<List<SendableFile>>(emptyList())
-
-    fun setPendingSharedFiles(files: List<SendableFile>) {
-        pendingSharedFiles.value = files
-    }
-
-    /**
-     * True the instant the user has picked *anything* to send - from MediaStore, from the
-     * folder browser, or from another app's share sheet - regardless of whether a device is
-     * connected yet. This is what makes "pick files first, then connect" possible: the Send
-     * screen checks this to decide whether to jump straight to Transferring once a device is
-     * found, instead of always routing back through the picker.
-     */
-    val hasPendingCart: StateFlow<Boolean> = combine(
-        allFiles, browseSelectionSummary, pendingSharedFiles
-    ) { files, browseSummary, shared ->
-        files.any { it.isSelected } || browseSummary.first > 0 || shared.isNotEmpty()
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
-
-    data class PendingCartSummary(val count: Int, val totalBytes: Long, val previewNames: List<String>, val previewSources: List<Pair<String?, String>>)
-
-    /** What Send shows as "here's what's queued" before a transfer actually starts - a real
-     *  preview instead of the previous silent "pick files below to send" caption with no
-     *  visible list of what was actually selected. previewSources pairs a display-source (for
-     *  a thumbnail, when there is one) with a category, mirroring FileItemEntity.displaySource()
-     *  - browse/share-intent items don't have an extracted thumbnail source, so those entries
-     *  carry a null source and fall back to a plain category icon in the UI. */
-    val pendingCartSummary: StateFlow<PendingCartSummary> = combine(
-        allFiles, browseSelectionSummary, pendingSharedFiles
-    ) { files, browseSummary, shared ->
-        val selected = files.filter { it.isSelected }
-        val count = selected.size + browseSummary.first + shared.size
-        val bytes = selected.sumOf { it.sizeBytes } + browseSummary.second + shared.sumOf { it.sizeBytes }
-        val previewNames = (selected.map { it.name } + shared.map { it.name }).take(6)
-        val previewSources = (selected.map { it.displaySource() to it.category } + shared.map { null to "Documents" }).take(6)
-        PendingCartSummary(count, bytes, previewNames, previewSources)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PendingCartSummary(0, 0, emptyList(), emptyList()))
-
-    // ---------- History ----------
-
-    fun deleteTransfer(transfer: TransferEntity) {
-        viewModelScope.launch { dao.deleteTransfer(transfer) }
-    }
-
-    fun clearAllHistory() {
-        viewModelScope.launch { dao.clearAllTransfers() }
-    }
-
     private fun categoryForFile(name: String): String = when {
-        name.endsWith(".jpg", true) || name.endsWith(".png", true) || name.endsWith(".jpeg", true) -> "PHOTO"
+        name.endsWith(".jpg", true) || name.endsWith(".png", true) || name.endsWith(".jpeg", true) || name.endsWith(".webp", true) -> "PHOTO"
         name.endsWith(".mp4", true) || name.endsWith(".mov", true) || name.endsWith(".mkv", true) -> "VIDEO"
-        name.endsWith(".mp3", true) || name.endsWith(".m4a", true) || name.endsWith(".wav", true) -> "AUDIO"
+        name.endsWith(".mp3", true) || name.endsWith(".m4a", true) || name.endsWith(".wav", true) || name.endsWith(".flac", true) -> "AUDIO"
         name.endsWith(".apk", true) -> "APP"
-        name.endsWith(".zip", true) || name.endsWith(".rar", true) -> "ARCHIVE"
+        name.endsWith(".zip", true) || name.endsWith(".rar", true) || name.endsWith(".7z", true) -> "ARCHIVE"
         else -> "DOC"
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        sessionRegistry.cancelAll()
+        wifiDirect.stop()
+        fileReceiver.stop()
+        bleNearby.stop()
+        releaseTransferWakeLock()
+        SparkTransferService.stopIfIdle(appContext)
     }
 }

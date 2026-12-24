@@ -14,11 +14,14 @@
 
     <!-- Wi-Fi Direct & Nearby Wifi Devices (Android 13+) -->
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
+                     android:usesPermissionFlags="neverForLocation"
                      tools:targetApi="tiramisu" />
 
-    <!-- Location (Required pre-Android 13 for Wi-Fi Direct peer discovery) -->
-    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!-- Location (Required pre-Android 13 only for Wi-Fi Direct peer discovery) -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"
+                     android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"
+                     android:maxSdkVersion="32" />
 
     <!-- Bluetooth LE: fast nearby-device discovery/bootstrap only - actual file transfer
          always stays on Wi-Fi Direct. neverForLocation is accurate here: BLE scan results are

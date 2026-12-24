@@ -12,21 +12,40 @@ import android.net.wifi.p2p.WifiP2pGroup
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+/** Explicit Wi-Fi Direct lifecycle state for clean UI & session coordination. */
+enum class P2pState {
+    IDLE,
+    DISCOVERING,
+    CONNECTING,
+    GROUP_OWNER_WAITING,
+    GROUP_OWNER_LINKED,
+    CONNECTED_CLIENT,
+    ERROR,
+}
+
 /**
- * Thin, real wrapper around Android's WifiP2pManager (Wi-Fi Direct).
- * No simulated/fake devices anywhere here - every device in [peers] came from
- * an actual WIFI_P2P_PEERS_CHANGED_ACTION broadcast from the OS.
+ * Hardened wrapper around Android's WifiP2pManager with explicit disconnect detection,
+ * bounded BUSY retries, duplicate-start protection, and proper channel cleanup.
  */
 class WifiDirectManager(private val context: Context) {
 
     private val manager: WifiP2pManager? =
         context.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var channel: WifiP2pManager.Channel? = null
     private var receiver: BroadcastReceiver? = null
+    private var started = false
+
+    private val _state = MutableStateFlow(P2pState.IDLE)
+    val state: StateFlow<P2pState> = _state.asStateFlow()
 
     private val _isWifiP2pEnabled = MutableStateFlow(false)
     val isWifiP2pEnabled: StateFlow<Boolean> = _isWifiP2pEnabled.asStateFlow()
@@ -37,13 +56,9 @@ class WifiDirectManager(private val context: Context) {
     private val _connectionInfo = MutableStateFlow<WifiP2pInfo?>(null)
     val connectionInfo: StateFlow<WifiP2pInfo?> = _connectionInfo.asStateFlow()
 
-    private val _thisDeviceName = MutableStateFlow(android.os.Build.MODEL ?: "This device")
+    private val _thisDeviceName = MutableStateFlow(Build.MODEL ?: "This device")
     val thisDeviceName: StateFlow<String> = _thisDeviceName.asStateFlow()
 
-    /** This device's own Wi-Fi Direct MAC, as last reported by the OS. Handed out over BLE
-     *  (see [com.willyshare.willykez.net.BleNearbyManager.localInfoProvider]) so a nearby
-     *  peer can dial [connectByAddress] the instant they spot us over Bluetooth, instead of
-     *  waiting for their own `discoverPeers()` cycle to surface us. */
     private val _thisDeviceAddress = MutableStateFlow<String?>(null)
     val thisDeviceAddress: StateFlow<String?> = _thisDeviceAddress.asStateFlow()
 
@@ -56,35 +71,29 @@ class WifiDirectManager(private val context: Context) {
     private val _groupInfo = MutableStateFlow<WifiP2pGroup?>(null)
     val groupInfo: StateFlow<WifiP2pGroup?> = _groupInfo.asStateFlow()
 
-    /**
-     * True only once a *real* peer has joined our self-created group - i.e. this device is
-     * the group owner AND the group's client list is non-empty. Forming the group by
-     * yourself (host with zero clients) must never read as "connected"; that was the source
-     * of the false-positive "Connected" notification firing the instant the QR was shown,
-     * before any sender had actually joined.
-     */
     private val _hostHasPeer = MutableStateFlow(false)
     val hostHasPeer: StateFlow<Boolean> = _hostHasPeer.asStateFlow()
 
-    private fun refreshGroupInfo() {
-        val mgr = manager ?: return
-        val ch = channel ?: return
-        try {
-            mgr.requestGroupInfo(ch) { group ->
-                _groupInfo.value = group
-                _hostHasPeer.value = group?.isGroupOwner == true && group.clientList.isNotEmpty()
-            }
-        } catch (_: SecurityException) {
-        }
-    }
-
     val isFastConnectSupported: Boolean get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-
     val isSupported: Boolean get() = manager != null
 
+    /** Called whenever an active P2P group transitions from formed to disconnected. */
+    var onLinkLost: (() -> Unit)? = null
+
+    private val macRegex = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+    private val placeholderAddresses = setOf("02:00:00:00:00:00", "00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff")
+
+    fun isWellFormedDeviceAddress(address: String?): Boolean =
+        !address.isNullOrBlank() && macRegex.matches(address) && address.lowercase() !in placeholderAddresses
+
     fun start() {
+        if (started) return
         val mgr = manager ?: return
-        channel = mgr.initialize(context, context.mainLooper, null)
+        started = true
+        channel = mgr.initialize(context, context.mainLooper) {
+            _lastError.value = "Wi-Fi Direct channel disconnected"
+            _state.value = P2pState.ERROR
+        }
 
         val filter = IntentFilter().apply {
             addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
@@ -98,43 +107,53 @@ class WifiDirectManager(private val context: Context) {
             override fun onReceive(ctx: Context, intent: Intent) {
                 when (intent.action) {
                     WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
-                        val state = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1)
-                        _isWifiP2pEnabled.value = state == WifiP2pManager.WIFI_P2P_STATE_ENABLED
+                        val p2pState = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1)
+                        _isWifiP2pEnabled.value = p2pState == WifiP2pManager.WIFI_P2P_STATE_ENABLED
                     }
-
                     WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
                         val ch = channel ?: return
                         try {
                             mgr.requestPeers(ch) { peerList ->
                                 _peers.value = peerList.deviceList.toList()
                             }
-                        } catch (e: SecurityException) {
-                            _lastError.value = "Missing permission to read nearby devices"
+                        } catch (_: SecurityException) {
+                            _lastError.value = "Nearby devices permission required"
                         }
                     }
-
                     WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
                         val ch = channel ?: return
+                        val wasConnected = _connectionInfo.value?.groupFormed == true
                         try {
-                            mgr.requestConnectionInfo(ch) { info -> _connectionInfo.value = info }
+                            mgr.requestConnectionInfo(ch) { info ->
+                                _connectionInfo.value = info
+                                if (info == null || !info.groupFormed) {
+                                    _hostHasPeer.value = false
+                                    if (!_isDiscovering.value) _state.value = P2pState.IDLE
+                                    if (wasConnected) onLinkLost?.invoke()
+                                } else if (!info.isGroupOwner) {
+                                    _state.value = P2pState.CONNECTED_CLIENT
+                                }
+                            }
                             mgr.requestGroupInfo(ch) { group ->
                                 _groupInfo.value = group
-                                _hostHasPeer.value = group?.isGroupOwner == true && group.clientList.isNotEmpty()
+                                val hasPeer = group?.isGroupOwner == true && group.clientList.isNotEmpty()
+                                _hostHasPeer.value = hasPeer
+                                if (group?.isGroupOwner == true) {
+                                    _state.value = if (hasPeer) P2pState.GROUP_OWNER_LINKED else P2pState.GROUP_OWNER_WAITING
+                                }
                             }
                         } catch (_: SecurityException) {
                         }
                     }
-
                     WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION -> {
-                        val device =
-                            intent.getParcelableExtra<WifiP2pDevice>(WifiP2pManager.EXTRA_WIFI_P2P_DEVICE)
+                        val device = IntentCompat.getParcelableExtra(
+                            intent,
+                            WifiP2pManager.EXTRA_WIFI_P2P_DEVICE,
+                            WifiP2pDevice::class.java,
+                        )
                         if (!device?.deviceName.isNullOrBlank()) {
                             _thisDeviceName.value = device!!.deviceName
                         }
-                        // deviceAddress here is frequently randomized/anonymized on Android 12+
-                        // for apps without NEARBY_WIFI_DEVICES, but on the rare devices where
-                        // it isn't, this is the cheapest possible way to pick it up - no extra
-                        // permission or API call beyond what discovery already needs.
                         if (!device?.deviceAddress.isNullOrBlank()) {
                             _thisDeviceAddress.value = device!!.deviceAddress
                         }
@@ -143,24 +162,10 @@ class WifiDirectManager(private val context: Context) {
             }
         }
         receiver = br
-        // ContextCompat handles the version branching: on API 33+, Android requires an
-        // explicit exported/not-exported flag for any context-registered receiver, or it
-        // can throw at runtime. These are all system Wi-Fi Direct broadcasts - no other app
-        // should be able to spoof them into this receiver, so NOT_EXPORTED is correct here.
-        androidx.core.content.ContextCompat.registerReceiver(
-            context, br, filter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
-        )
+        ContextCompat.registerReceiver(context, br, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         refreshOwnDeviceInfo()
     }
 
-    /** A second, more reliable source for [thisDeviceAddress]/[thisDeviceName] than waiting on
-     *  a THIS_DEVICE_CHANGED broadcast that may not fire again once already delivered once.
-     *  Public and re-callable: [start] fires this once at ViewModel init, which is normally
-     *  *before* the person has granted NEARBY_WIFI_DEVICES from the Send screen - so that
-     *  first call frequently captures the anonymized placeholder address and, without a
-     *  second call after permission is actually granted, would broadcast that placeholder
-     *  over BLE to every peer for the rest of the session. Call this again once discovery
-     *  permissions are confirmed (see [com.willyshare.willykez.ui.PulseViewModel.startPeerDiscovery]). */
     @SuppressLint("MissingPermission")
     fun refreshOwnDeviceInfo() {
         val mgr = manager ?: return
@@ -175,28 +180,20 @@ class WifiDirectManager(private val context: Context) {
         }
     }
 
-    /** Wi-Fi Direct only needs a MAC to dial `connect()` - it doesn't validate the string
-     *  itself, so a malformed or placeholder address doesn't fail fast, it just hangs the
-     *  connection attempt with zero feedback. [PLACEHOLDER_ADDRESSES] specifically catches the
-     *  well-known Android privacy placeholder ("02:00:00:00:00:00") that `requestDeviceInfo`/
-     *  `THIS_DEVICE_CHANGED` hand back when this app doesn't (yet) hold NEARBY_WIFI_DEVICES -
-     *  which is exactly the address that gets broadcast over BLE to peers in that window, so
-     *  catching it here turns an indefinite "Connecting..." into an immediate, clear message. */
-    private val MAC_REGEX = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
-    private val PLACEHOLDER_ADDRESSES = setOf("02:00:00:00:00:00", "00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff")
-
-    fun isWellFormedDeviceAddress(address: String?): Boolean =
-        !address.isNullOrBlank() && MAC_REGEX.matches(address) && address.lowercase() !in PLACEHOLDER_ADDRESSES
-
-    fun stop() {
-        stopDiscovery()
-        receiver?.let {
-            try {
-                context.unregisterReceiver(it)
-            } catch (_: IllegalArgumentException) {
+    private fun refreshGroupInfo() {
+        val mgr = manager ?: return
+        val ch = channel ?: return
+        try {
+            mgr.requestGroupInfo(ch) { group ->
+                _groupInfo.value = group
+                val hasPeer = group?.isGroupOwner == true && group.clientList.isNotEmpty()
+                _hostHasPeer.value = hasPeer
+                if (group?.isGroupOwner == true) {
+                    _state.value = if (hasPeer) P2pState.GROUP_OWNER_LINKED else P2pState.GROUP_OWNER_WAITING
+                }
             }
+        } catch (_: SecurityException) {
         }
-        receiver = null
     }
 
     @SuppressLint("MissingPermission")
@@ -208,15 +205,22 @@ class WifiDirectManager(private val context: Context) {
                 override fun onSuccess() {
                     _isDiscovering.value = true
                     _lastError.value = null
+                    if (_connectionInfo.value?.groupFormed != true) {
+                        _state.value = P2pState.DISCOVERING
+                    }
                 }
 
                 override fun onFailure(reason: Int) {
                     _isDiscovering.value = false
                     _lastError.value = "Discovery failed (code $reason)"
+                    if (_connectionInfo.value?.groupFormed != true) {
+                        _state.value = P2pState.ERROR
+                    }
                 }
             })
-        } catch (e: SecurityException) {
-            _lastError.value = "Location / Nearby devices permission required"
+        } catch (_: SecurityException) {
+            _lastError.value = "Nearby devices permission required"
+            _state.value = P2pState.ERROR
         }
     }
 
@@ -228,22 +232,13 @@ class WifiDirectManager(private val context: Context) {
             mgr.stopPeerDiscovery(ch, null)
         } catch (_: Exception) {
         }
+        if (_state.value == P2pState.DISCOVERING) _state.value = P2pState.IDLE
     }
 
-    @SuppressLint("MissingPermission")
     fun connect(device: WifiP2pDevice, onResult: (Boolean, String) -> Unit) {
         connectToAddress(device.deviceAddress, device.deviceName, onResult)
     }
 
-    /**
-     * BLE fast path: dials a Wi-Fi Direct connect using an address handed over by
-     * [BleNearbyManager]'s GATT exchange, without needing that peer to have shown up in our
-     * own `discoverPeers()` list first. Wi-Fi Direct's `connect()` only needs the MAC - it
-     * doesn't care whether the caller learned it via P2P discovery or another channel - so
-     * this is a legitimate shortcut, not a protocol workaround: it just skips the slowest
-     * part (waiting for our own discovery cycle to notice them) while every subsequent step
-     * (negotiation, group formation, the match-code handshake) is identical to the normal path.
-     */
     fun connectByAddress(address: String, displayName: String, onResult: (Boolean, String) -> Unit) {
         connectToAddress(address, displayName, onResult)
     }
@@ -253,47 +248,353 @@ class WifiDirectManager(private val context: Context) {
         address: String,
         displayName: String,
         onResult: (Boolean, String) -> Unit,
-        attempt: Int = 1
+        attempt: Int = 1,
     ) {
         val mgr = manager ?: return onResult(false, "Wi-Fi Direct not supported")
-        val ch = channel ?: return onResult(false, "Not initialized")
+        val ch = channel ?: return onResult(false, "Wi-Fi Direct not initialized")
         if (!isWellFormedDeviceAddress(address)) {
-            // Bailing here instead of calling connect() anyway is the whole point: an
-            // anonymized/placeholder address would otherwise sit in Wi-Fi Direct's own
-            // negotiation indefinitely with no failure callback at all - this is what used to
-            // read as "the receiver connects, the sender just waits forever."
-            onResult(false, "Couldn't read $displayName's Wi-Fi address yet - try again in a moment")
+            onResult(false, "Still reading $displayName's Wi-Fi address — try again")
             return
         }
+        _state.value = P2pState.CONNECTING
         val config = WifiP2pConfig().apply {
             deviceAddress = address
             wps.setup = WpsInfo.PBC
-            // 0 means least inclination to be the Group Owner (Client)
             groupOwnerIntent = 0
         }
         try {
             mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
-                    onResult(true, "Connecting to $displayName\u2026")
+                    onResult(true, "Connecting to $displayName…")
                 }
 
                 override fun onFailure(reason: Int) {
-                    // Reason 2 = BUSY: extremely common right after a previous group/connection
-                    // was torn down, since the driver hasn't finished cleaning up yet. A blind
-                    // "connection failed" here is the single most common false-negative this
-                    // app used to surface - one short-delayed retry clears the vast majority
-                    // of them without the person having to notice or tap anything twice.
-                    if (reason == WifiP2pManager.BUSY && attempt < 2) {
-                        android.os.Handler(context.mainLooper).postDelayed({
+                    if (reason == WifiP2pManager.BUSY && attempt < 3) {
+                        mainHandler.postDelayed({
                             connectToAddress(address, displayName, onResult, attempt + 1)
-                        }, 1200L)
+                        }, 900L * attempt)
                     } else {
-                        onResult(false, "Connection failed (code $reason)")
+                        _state.value = P2pState.ERROR
+                        val msg = "Connection failed (code $reason)"
+                        _lastError.value = msg
+                        onResult(false, msg)
                     }
                 }
             })
-        } catch (e: SecurityException) {
+        } catch (_: SecurityException) {
+            _state.value = P2pState.ERROR
             onResult(false, "Missing permission to connect")
+        }
+    }
+
+    /** Outcome of creating a Wi-Fi Direct group for QR pairing. */
+    data class FastGroupResult(
+        val success: Boolean,
+        val message: String,
+        val networkName: String? = null,
+        val passphrase: String? = null,
+        val is5Ghz: Boolean = false,
+        val needsWifi: Boolean = false,
+        val needsPermission: Boolean = false,
+    )
+
+    private fun isWifiEnabled(): Boolean {
+        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
+        return wm?.isWifiEnabled != false
+    }
+
+    private fun is5GhzSupported(): Boolean {
+        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
+        return wm?.is5GHzBandSupported == true
+    }
+
+    private fun describeP2pError(reason: Int): String = when (reason) {
+        WifiP2pManager.P2P_UNSUPPORTED -> "Wi-Fi Direct isn't supported on this device"
+        WifiP2pManager.BUSY -> "Wi-Fi Direct is busy — tap Retry in a moment"
+        WifiP2pManager.NO_SERVICE_REQUESTS -> "No pending service requests"
+        else -> "Couldn't start direct group (code $reason)"
+    }
+
+    @SuppressLint("MissingPermission")
+    fun createFastGroup(
+        networkName: String,
+        passphrase: String,
+        preferHighSpeed: Boolean,
+        onResult: (FastGroupResult) -> Unit,
+    ) {
+        val mgr = manager ?: return onResult(
+            FastGroupResult(false, "Wi-Fi Direct isn't supported on this device")
+        )
+        val ch = channel ?: return onResult(
+            FastGroupResult(false, "Wi-Fi Direct isn't ready yet — tap Retry")
+        )
+        if (!isWifiEnabled()) {
+            return onResult(
+                FastGroupResult(false, "Turn on Wi-Fi to create a pairing group", needsWifi = true)
+            )
+        }
+        _hostHasPeer.value = false
+
+        var finished = false
+        fun finish(result: FastGroupResult) {
+            if (finished) return
+            finished = true
+            mainHandler.post { onResult(result) }
+        }
+
+        fun completeWithGroupInfo(
+            fallbackName: String?,
+            fallbackPass: String?,
+            is5Ghz: Boolean,
+            label: String,
+        ) {
+            _state.value = P2pState.GROUP_OWNER_WAITING
+            try {
+                mgr.requestGroupInfo(ch) { group ->
+                    _groupInfo.value = group
+                    val realName = group?.networkName?.takeIf { it.isNotBlank() } ?: fallbackName
+                    val realPass = group?.passphrase?.takeIf { it.isNotBlank() } ?: fallbackPass
+                    val actual5Ghz = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && group != null) {
+                        group.frequency >= 5000 || is5Ghz
+                    } else is5Ghz
+                    finish(
+                        FastGroupResult(
+                            success = true,
+                            message = label,
+                            networkName = realName,
+                            passphrase = realPass,
+                            is5Ghz = actual5Ghz,
+                        )
+                    )
+                }
+            } catch (_: SecurityException) {
+                finish(
+                    FastGroupResult(
+                        success = true,
+                        message = label,
+                        networkName = fallbackName,
+                        passphrase = fallbackPass,
+                        is5Ghz = is5Ghz,
+                    )
+                )
+            }
+        }
+
+        fun tryPlainGroup(attempt: Int = 1) {
+            try {
+                mgr.createGroup(ch, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        // Brief settle so requestGroupInfo reads the newly assigned SSID/passphrase
+                        mainHandler.postDelayed({
+                            completeWithGroupInfo(
+                                fallbackName = null,
+                                fallbackPass = null,
+                                is5Ghz = false,
+                                label = "Direct group ready",
+                            )
+                        }, 300L)
+                    }
+
+                    override fun onFailure(reason: Int) {
+                        if ((reason == WifiP2pManager.BUSY || reason == WifiP2pManager.ERROR) && attempt < 2) {
+                            mainHandler.postDelayed({ tryPlainGroup(attempt + 1) }, 750L)
+                        } else {
+                            finish(
+                                FastGroupResult(
+                                    success = false,
+                                    message = describeP2pError(reason),
+                                    needsWifi = !isWifiEnabled(),
+                                )
+                            )
+                        }
+                    }
+                })
+            } catch (_: SecurityException) {
+                finish(FastGroupResult(false, "Allow Nearby devices permission to host a direct link", needsPermission = true))
+            }
+        }
+
+        fun tryCustomConfig(band: Int, label: String, onFallback: () -> Unit, attempt: Int = 1) {
+            if (!isFastConnectSupported) {
+                onFallback()
+                return
+            }
+            try {
+                val config = WifiP2pConfig.Builder()
+                    .setNetworkName(networkName)
+                    .setPassphrase(passphrase)
+                    .enablePersistentMode(false)
+                    .setGroupOperatingBand(band)
+                    .build()
+                mgr.createGroup(ch, config, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        mainHandler.postDelayed({
+                            completeWithGroupInfo(
+                                fallbackName = networkName,
+                                fallbackPass = passphrase,
+                                is5Ghz = band == WifiP2pConfig.GROUP_OWNER_BAND_5GHZ,
+                                label = label,
+                            )
+                        }, 250L)
+                    }
+
+                    override fun onFailure(reason: Int) {
+                        if (reason == WifiP2pManager.BUSY && attempt < 2) {
+                            mainHandler.postDelayed({ tryCustomConfig(band, label, onFallback, attempt + 1) }, 650L)
+                        } else {
+                            onFallback()
+                        }
+                    }
+                })
+            } catch (_: SecurityException) {
+                finish(FastGroupResult(false, "Allow Nearby devices permission to host a direct link", needsPermission = true))
+            } catch (_: IllegalArgumentException) {
+                onFallback()
+            } catch (_: IllegalStateException) {
+                onFallback()
+            }
+        }
+
+        fun launchCreationLadder() {
+            val use5Ghz = isFastConnectSupported && preferHighSpeed && is5GhzSupported()
+            when {
+                use5Ghz -> tryCustomConfig(
+                    band = WifiP2pConfig.GROUP_OWNER_BAND_5GHZ,
+                    label = "5 GHz direct group ready",
+                    onFallback = {
+                        tryCustomConfig(
+                            band = WifiP2pConfig.GROUP_OWNER_BAND_AUTO,
+                            label = "Direct group ready (2.4 GHz)",
+                            onFallback = { tryPlainGroup() },
+                        )
+                    },
+                )
+                isFastConnectSupported -> tryCustomConfig(
+                    band = WifiP2pConfig.GROUP_OWNER_BAND_AUTO,
+                    label = "Direct group ready",
+                    onFallback = { tryPlainGroup() },
+                )
+                else -> tryPlainGroup()
+            }
+        }
+
+        fun teardownExistingAndCreate() {
+            try {
+                mgr.requestGroupInfo(ch) { existingGroup ->
+                    if (existingGroup != null) {
+                        mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
+                            override fun onSuccess() {
+                                mainHandler.postDelayed({ launchCreationLadder() }, 450L)
+                            }
+                            override fun onFailure(reason: Int) {
+                                mainHandler.postDelayed({ launchCreationLadder() }, 450L)
+                            }
+                        })
+                    } else {
+                        launchCreationLadder()
+                    }
+                }
+            } catch (_: SecurityException) {
+                finish(FastGroupResult(false, "Allow Nearby devices permission to host a direct link", needsPermission = true))
+            }
+        }
+
+        // Stop active peer discovery first — calling createGroup() while scanning reliably
+        // triggers WifiP2pManager.ERROR (code 0) or BUSY (code 2) on Samsung/MediaTek chips.
+        if (_isDiscovering.value) {
+            _isDiscovering.value = false
+            try {
+                mgr.stopPeerDiscovery(ch, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        mainHandler.postDelayed({ teardownExistingAndCreate() }, 250L)
+                    }
+                    override fun onFailure(reason: Int) {
+                        mainHandler.postDelayed({ teardownExistingAndCreate() }, 250L)
+                    }
+                })
+            } catch (_: SecurityException) {
+                teardownExistingAndCreate()
+            }
+        } else {
+            teardownExistingAndCreate()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun joinFastGroup(networkName: String, passphrase: String, onResult: (Boolean, String) -> Unit) {
+        val mgr = manager ?: return onResult(false, "Wi-Fi Direct isn't supported on this device")
+        val ch = channel ?: return onResult(false, "Wi-Fi Direct isn't ready yet")
+        if (!isFastConnectSupported) {
+            return onResult(false, "High-speed mode requires Android 10+")
+        }
+        if (!isWifiEnabled()) {
+            return onResult(false, "Turn on Wi-Fi to join this pairing code")
+        }
+        _state.value = P2pState.CONNECTING
+        val config = WifiP2pConfig.Builder()
+            .setNetworkName(networkName)
+            .setPassphrase(passphrase)
+            .build()
+
+        fun proceedToJoin(attempt: Int = 1) {
+            try {
+                mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        onResult(true, "Joining direct link…")
+                    }
+
+                    override fun onFailure(reason: Int) {
+                        if ((reason == WifiP2pManager.BUSY || reason == WifiP2pManager.ERROR) && attempt < 3) {
+                            mainHandler.postDelayed({ proceedToJoin(attempt + 1) }, 750L * attempt)
+                        } else {
+                            _state.value = P2pState.ERROR
+                            onResult(false, describeP2pError(reason))
+                        }
+                    }
+                })
+            } catch (_: SecurityException) {
+                _state.value = P2pState.ERROR
+                onResult(false, "Allow Nearby devices permission to connect")
+            }
+        }
+
+        fun teardownAndJoin() {
+            try {
+                mgr.requestGroupInfo(ch) { existingGroup ->
+                    if (existingGroup != null) {
+                        mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
+                            override fun onSuccess() {
+                                mainHandler.postDelayed({ proceedToJoin() }, 450L)
+                            }
+                            override fun onFailure(reason: Int) {
+                                mainHandler.postDelayed({ proceedToJoin() }, 450L)
+                            }
+                        })
+                    } else {
+                        proceedToJoin()
+                    }
+                }
+            } catch (_: SecurityException) {
+                onResult(false, "Allow Nearby devices permission to connect")
+            }
+        }
+
+        if (_isDiscovering.value) {
+            _isDiscovering.value = false
+            try {
+                mgr.stopPeerDiscovery(ch, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        mainHandler.postDelayed({ teardownAndJoin() }, 250L)
+                    }
+                    override fun onFailure(reason: Int) {
+                        mainHandler.postDelayed({ teardownAndJoin() }, 250L)
+                    }
+                })
+            } catch (_: SecurityException) {
+                teardownAndJoin()
+            }
+        } else {
+            teardownAndJoin()
         }
     }
 
@@ -307,176 +608,36 @@ class WifiDirectManager(private val context: Context) {
         _connectionInfo.value = null
         _groupInfo.value = null
         _hostHasPeer.value = false
-    }
-
-    /**
-     * HOST side of "high-speed mode": creates this device's own autonomous Wi-Fi Direct
-     * group and, on Android 10+, pins it to the 5GHz band - the same trick apps like
-     * Xender use to get 30-40 MB/s instead of the ~6 MB/s a 2.4GHz link caps out at.
-     * On older Android versions there's no API to force the band, so this falls back to
-     * a normal (auto-band) group; the caller should treat [preferHighSpeed] as a best effort.
-     */
-    @SuppressLint("MissingPermission")
-    fun createFastGroup(networkName: String, passphrase: String, preferHighSpeed: Boolean, onResult: (Boolean, String) -> Unit) {
-        val mgr = manager ?: return onResult(false, "Wi-Fi Direct not supported")
-        val ch = channel ?: return onResult(false, "Not initialized")
-        _hostHasPeer.value = false
-
-        val plainListener = object : WifiP2pManager.ActionListener {
-            override fun onSuccess() {
-                refreshGroupInfo()
-                onResult(true, "Group created")
-            }
-            override fun onFailure(reason: Int) {
-                onResult(false, "Group creation failed (code $reason)")
-            }
-        }
-
-        val fastListener = object : WifiP2pManager.ActionListener {
-            override fun onSuccess() {
-                refreshGroupInfo()
-                onResult(true, "Group created (5GHz)")
-            }
-
-            override fun onFailure(reason: Int) {
-                // Common on budget/Go-edition chipsets: the OS rejects a forced 5GHz group.
-                // Don't just give up - a normal (auto-band) group still works fine.
-                try {
-                    mgr.createGroup(ch, plainListener)
-                } catch (e2: SecurityException) {
-                    onResult(false, "Missing permission to create group")
-                }
-            }
-        }
-
-        fun proceedToCreate() {
-            try {
-                if (isFastConnectSupported && preferHighSpeed) {
-                    val config = WifiP2pConfig.Builder()
-                        .setNetworkName(networkName)
-                        .setPassphrase(passphrase)
-                        .enablePersistentMode(false)
-                        .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ)
-                        .build()
-                    config.groupOwnerIntent = 15
-                    mgr.createGroup(ch, config, fastListener)
-                } else {
-                    // Pre-Q devices (or high-speed mode turned off): plain autonomous group,
-                    // band is whatever the chipset/driver picks. This is always available on
-                    // every Android version - it's the reliable baseline, not a fallback of
-                    // last resort, since it doesn't depend on already being on some Wi-Fi network.
-                    mgr.createGroup(ch, plainListener)
-                }
-            } catch (e: SecurityException) {
-                onResult(false, "Missing permission to create group")
-            } catch (e: IllegalArgumentException) {
-                // Some OEMs reject the network name/passphrase format outright - fall back to
-                // auto-generated credentials via the plain (no explicit config) overload.
-                try {
-                    mgr.createGroup(ch, plainListener)
-                } catch (e2: SecurityException) {
-                    onResult(false, "Missing permission to create group")
-                }
-            }
-        }
-
-        // Tear down any existing group FIRST. createGroup() fails with BUSY if this device
-        // is already part of a group - which is exactly what happens when "High-speed Mode"
-        // gets flipped after MyQrScreen already formed a group on entry. Without this, toggling
-        // the switch silently fails to actually change bands: the fast attempt fails BUSY, the
-        // plain fallback also fails BUSY, and the QR ends up advertising credentials for a
-        // group that was never actually (re)created - while the real, still-live group is
-        // still on the old band. requestGroupInfo's callback always fires (null group is a
-        // valid "nothing to remove" result), so this never leaves proceedToCreate() uncalled.
-        try {
-            mgr.requestGroupInfo(ch) { existingGroup ->
-                if (existingGroup != null) {
-                    mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
-                        override fun onSuccess() = proceedToCreate()
-                        override fun onFailure(reason: Int) = proceedToCreate() // proceed anyway; worst case createGroup fails cleanly on its own
-                    })
-                } else {
-                    proceedToCreate()
-                }
-            }
-        } catch (e: SecurityException) {
-            onResult(false, "Missing permission to create group")
-        }
-    }
-
-    /**
-     * CLIENT side of "high-speed mode": joins a group created by [createFastGroup] directly
-     * using the network name + passphrase carried in the QR code - no discovery/pairing
-     * dialog needed. Requires Android 10+; call [isFastConnectSupported] first.
-     */
-    @SuppressLint("MissingPermission")
-    fun joinFastGroup(networkName: String, passphrase: String, onResult: (Boolean, String) -> Unit) {
-        val mgr = manager ?: return onResult(false, "Wi-Fi Direct not supported")
-        val ch = channel ?: return onResult(false, "Not initialized")
-        if (!isFastConnectSupported) {
-            return onResult(false, "High-speed mode needs Android 10 or newer")
-        }
-
-        val config = WifiP2pConfig.Builder()
-            .setNetworkName(networkName)
-            .setPassphrase(passphrase)
-            .build()
-        // 0 means least inclination to be the Group Owner (Client)
-        config.groupOwnerIntent = 0
-
-        fun proceedToJoin(attempt: Int = 1) {
-            try {
-                mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
-                    override fun onSuccess() {
-                        // Same caveat as everywhere else in this file: this only means the
-                        // request was accepted, not that the join actually completed - the
-                        // real confirmation is connectionInfo.groupFormed, observed by
-                        // PulseViewModel's collector. Callers arm their own watchdog off this
-                        // "true" the same way they do for [connect]/[connectByAddress].
-                        onResult(true, "Connecting\u2026")
-                    }
-
-                    override fun onFailure(reason: Int) {
-                        // Same BUSY race as connectToAddress: the driver can still be settling
-                        // right after the teardown above completes. One short delayed retry
-                        // before surfacing a real failure.
-                        if (reason == WifiP2pManager.BUSY && attempt < 2) {
-                            android.os.Handler(context.mainLooper).postDelayed({ proceedToJoin(attempt + 1) }, 1200L)
-                        } else {
-                            onResult(false, "Connection failed (code $reason)")
-                        }
-                    }
-                })
-            } catch (e: SecurityException) {
-                onResult(false, "Missing permission to connect")
-            }
-        }
-
-        // Same reasoning as createFastGroup's pre-create teardown: connect() to a fresh group
-        // fails BUSY if this device is still lingering in a previous group/negotiation - the
-        // single most likely case being a re-scan after a first QR attempt didn't pan out.
-        // Without this, a retry scan would silently keep failing BUSY with no indication why.
-        try {
-            mgr.requestGroupInfo(ch) { existingGroup ->
-                if (existingGroup != null) {
-                    mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
-                        override fun onSuccess() = proceedToJoin()
-                        override fun onFailure(reason: Int) = proceedToJoin()
-                    })
-                } else {
-                    proceedToJoin()
-                }
-            }
-        } catch (e: SecurityException) {
-            onResult(false, "Missing permission to connect")
-        }
+        _state.value = P2pState.IDLE
     }
 
     fun stopGroup() {
         val mgr = manager ?: return
         val ch = channel ?: return
-        try { mgr.removeGroup(ch, null) } catch (_: Exception) {}
+        try {
+            mgr.removeGroup(ch, null)
+        } catch (_: Exception) {
+        }
         _groupInfo.value = null
         _hostHasPeer.value = false
+        if (_connectionInfo.value?.groupFormed != true) {
+            _state.value = P2pState.IDLE
+        }
+    }
+
+    fun stop() {
+        if (!started) return
+        started = false
+        mainHandler.removeCallbacksAndMessages(null)
+        stopDiscovery()
+        receiver?.let {
+            runCatching { context.unregisterReceiver(it) }
+        }
+        receiver = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            runCatching { channel?.close() }
+        }
+        channel = null
+        _state.value = P2pState.IDLE
     }
 }

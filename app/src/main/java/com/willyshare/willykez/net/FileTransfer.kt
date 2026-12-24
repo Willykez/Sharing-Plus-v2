@@ -2,670 +2,1197 @@ package com.willyshare.willykez.net
 
 import android.content.Context
 import android.net.Uri
+import androidx.documentfile.provider.DocumentFile
+import com.willyshare.willykez.core.FileProgressItem
+import com.willyshare.willykez.core.FileTransferStatus
+import com.willyshare.willykez.core.TransferProgress
+import com.willyshare.willykez.net.protocol.RelayProtocol
+import com.willyshare.willykez.net.protocol.SessionControlRegistry
+import com.willyshare.willykez.net.protocol.SpeedTracker
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.net.InetSocketAddress
-import java.nio.channels.ServerSocketChannel
+import java.net.NetworkInterface
 import java.nio.channels.SocketChannel
 import java.nio.charset.StandardCharsets
 import java.util.Collections
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.CRC32
 
-const val TRANSFER_PORT = 8988
-const val PARALLEL_STREAMS = 4
-private const val CHUNK_SIZE = 4 * 1024 * 1024
-private const val SOCKET_BUF = 2 shl 20 // 2 MB - a 5GHz link can push a lot more than the 1 MB this used to be
-private const val PROGRESS_THROTTLE_MS = 120L
-
-/**
- * Java's default TCP connect timeout (used by the plain `SocketChannel.open(SocketAddress)`
- * this file used to call everywhere) can be 60-120+ seconds on some OEMs before it gives up -
- * long enough that a person has no way to tell "still trying" from "will never work," and no
- * feedback to act on either way. Every outbound connect in this file now goes through
- * [connectWithTimeout] instead, which bounds that wait to something a UI can actually recover
- * from.
- */
-private const val CONNECT_TIMEOUT_MS = 8_000
-/** A link that's JUST finished Wi-Fi Direct group formation can have a brief window (typically
- *  well under a second, but occasionally a couple of seconds on slower chipsets) where the
- *  interface is up but routing/ARP hasn't settled yet - a connect attempt in that window fails
- *  fast with "no route to host" even though the exact same attempt would succeed a moment
- *  later. One short-delayed retry absorbs that window instead of surfacing it as a hard failure.
- */
-private const val CONNECT_RETRY_DELAY_MS = 700L
-private const val MAX_CONNECT_ATTEMPTS = 3
-
-/** Opens [channel] to [hostIp]:[port] with a bounded connect timeout instead of the platform
- *  default. Kept as a small local helper (rather than changing every call site's signature)
- *  since every caller in this file already has a [SocketChannel] it wants connected in place. */
-private fun SocketChannel.connectBounded(hostIp: String, port: Int) {
-    socket().connect(InetSocketAddress(hostIp, port), CONNECT_TIMEOUT_MS)
-}
-
-/**
- * Opens a fresh [SocketChannel] to [hostIp]:[port], retrying transient early-connection
- * failures (timeout, connection refused, no route to host - all typical of a Wi-Fi Direct
- * link that's still settling) up to [MAX_CONNECT_ATTEMPTS] times with a short delay between
- * attempts. A successful connect returns immediately; a permanent failure (e.g. bad host)
- * still surfaces after the last attempt rather than retrying forever.
- */
-private fun openWithRetry(hostIp: String, port: Int): SocketChannel {
-    var lastError: Throwable? = null
-    repeat(MAX_CONNECT_ATTEMPTS) { attempt ->
-        try {
-            val channel = SocketChannel.open()
-            channel.connectBounded(hostIp, port)
-            return channel
-        } catch (t: Throwable) {
-            lastError = t
-            if (attempt < MAX_CONNECT_ATTEMPTS - 1) {
-                try { Thread.sleep(CONNECT_RETRY_DELAY_MS) } catch (_: InterruptedException) {}
-            }
-        }
-    }
-    throw lastError ?: java.io.IOException("Could not connect to $hostIp:$port")
-}
-
-/**
- * Every connection now opens with a single mode byte declaring the connecting party's intent,
- * BEFORE the existing totalCount/fileCount/file-data stream. This is what makes the QR
- * sender/receiver role swap possible without breaking the underlying transfer direction:
- *  - MODE_PUSH: "I am sending files to you" (the original, and still the only behavior for
- *    the Wi-Fi Direct peer-list connect flow) - unchanged wire format follows this byte.
- *  - MODE_PULL: "I am requesting your queued files" (used when a receiver scans a sender's
- *    QR code) - the accepting side must respond by switching into the sender role for this
- *    one connection and writing its pending cart down the same channel, instead of reading.
- */
-private const val MODE_PUSH: Byte = 1
-private const val MODE_PULL: Byte = 2
-/** A short-lived connection used only to exchange and confirm a match-code before either
- *  side commits to a real transfer - see [performPinHandshake] and [FileReceiveServer]'s
- *  onHandshakeRequested callback. Closed immediately after the confirm/decline byte, win or
- *  lose; the real MODE_PUSH/MODE_PULL connection (if confirmed) is opened separately after. */
-private const val MODE_HANDSHAKE: Byte = 3
-private const val HANDSHAKE_TIMEOUT_MS = 30_000
+const val TRANSFER_PORT = RelayProtocol.TRANSFER_PORT
+const val PARALLEL_STREAMS = RelayProtocol.PARALLEL_STREAMS
+private const val PROGRESS_THROTTLE_MS = 110L
 
 data class SendableFile(
     val uri: Uri,
     val name: String,
     val sizeBytes: Long,
-    /** "MyFolder/sub/file.txt" when this came from a selected folder; null for a flat pick. */
+    /** "MyFolder/sub/file.txt" when picked from a folder; null for flat selection. */
     val relativePath: String? = null,
-)
+) {
+    val wirePath: String get() = relativePath?.takeIf { it.isNotBlank() } ?: name
+}
 
-data class FileProgressItem(
-    val key: String,
-    val name: String,
-    val totalBytes: Long,
-    val transferredBytes: Long = 0L,
-    val speedBytesPerSec: Double = 0.0,
-    val isComplete: Boolean = false
-)
+/** Where received files land: plain folder or a user-chosen SAF tree. */
+sealed interface ReceiveTarget {
+    data class Plain(val dir: File) : ReceiveTarget
+    data class Tree(val context: Context, val treeUri: Uri) : ReceiveTarget
+}
 
-data class TransferProgress(
-    val files: List<FileProgressItem> = emptyList(),
-    val overallBytes: Long = 0L,
-    val overallTotal: Long = 0L,
-    val overallSpeed: Double = 0.0,
-    val isConnecting: Boolean = false,
-    val isComplete: Boolean = false,
-    val error: String? = null
+/** Transfer options configurable from Settings. */
+data class TransferOptions(
+    val verifyChecksum: Boolean = true,
+    val allowResume: Boolean = true,
 )
 
 object NetworkUtils {
     fun getLocalIpAddress(): String? {
         return try {
-            val interfaces = Collections.list(java.net.NetworkInterface.getNetworkInterfaces())
+            val interfaces = Collections.list(NetworkInterface.getNetworkInterfaces())
             for (intf in interfaces) {
                 val name = intf.name.lowercase()
                 if (!name.contains("wlan") && !name.contains("p2p") && !name.contains("ap")) continue
                 for (addr in Collections.list(intf.inetAddresses)) {
-                    if (!addr.isLoopbackAddress && addr.hostAddress?.contains(":") == false) return addr.hostAddress
+                    if (!addr.isLoopbackAddress && addr.hostAddress?.contains(":") == false) {
+                        return addr.hostAddress
+                    }
                 }
             }
             for (intf in interfaces) {
                 for (addr in Collections.list(intf.inetAddresses)) {
-                    if (!addr.isLoopbackAddress && addr.hostAddress?.contains(":") == false) return addr.hostAddress
+                    if (!addr.isLoopbackAddress && addr.hostAddress?.contains(":") == false) {
+                        return addr.hostAddress
+                    }
                 }
             }
             null
-        } catch (_: Exception) { null }
+        } catch (_: Exception) {
+            null
+        }
     }
 }
 
+private fun openSocketChannelBounded(
+    hostIp: String,
+    port: Int,
+    readTimeoutMs: Int = RelayProtocol.SOCKET_READ_TIMEOUT_MS,
+): SocketChannel {
+    var lastError: Throwable? = null
+    repeat(RelayProtocol.MAX_CONNECT_ATTEMPTS) { attempt ->
+        var channel: SocketChannel? = null
+        try {
+            channel = SocketChannel.open()
+            val s = channel.socket()
+            s.tcpNoDelay = true
+            s.keepAlive = true
+            s.sendBufferSize = RelayProtocol.SOCKET_BUFFER_BYTES
+            s.receiveBufferSize = RelayProtocol.SOCKET_BUFFER_BYTES
+            s.soTimeout = readTimeoutMs
+            s.connect(InetSocketAddress(hostIp, port), RelayProtocol.CONNECT_TIMEOUT_MS)
+            return channel
+        } catch (t: Throwable) {
+            runCatching { channel?.close() }
+            lastError = t
+            if (attempt < RelayProtocol.MAX_CONNECT_ATTEMPTS - 1) {
+                try {
+                    Thread.sleep(RelayProtocol.CONNECT_RETRY_BASE_MS * (attempt + 1))
+                } catch (_: InterruptedException) {
+                    throw t
+                }
+            }
+        }
+    }
+    throw lastError ?: IOException("Could not connect to $hostIp:$port")
+}
+
+private fun sanitizeRelativePath(raw: String): String {
+    val segments = raw.split('/', '\\')
+        .map { it.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim() }
+        .filter { it.isNotBlank() && it != "." && it != ".." }
+    return if (segments.isEmpty()) "received_file" else segments.joinToString("/")
+}
+
+private fun uniquePlainFile(dir: File, relPath: String): File {
+    val destination = File(dir, relPath)
+    destination.parentFile?.mkdirs()
+    if (!destination.exists()) return destination
+    val name = destination.name
+    val parent = destination.parentFile ?: dir
+    val dot = name.lastIndexOf('.')
+    val base = if (dot > 0) name.substring(0, dot) else name
+    val ext = if (dot > 0) name.substring(dot) else ""
+    var i = 1
+    var candidate = File(parent, "$base ($i)$ext")
+    while (candidate.exists()) {
+        i++
+        candidate = File(parent, "$base ($i)$ext")
+    }
+    return candidate
+}
+
+private fun tempPartFile(dir: File, sessionId: String, relPath: String): File {
+    val safeKey = "${sessionId.take(12)}_${relPath}".replace(Regex("[^a-zA-Z0-9._-]"), "_")
+    val partDir = File(dir, ".relay_part").apply { mkdirs() }
+    return File(partDir, "$safeKey.part")
+}
+
+private fun computeFileCrcPrefix(file: File, byteCount: Long): Long {
+    val crc = CRC32()
+    val buf = ByteArray(64 * 1024)
+    var remaining = byteCount
+    FileInputStream(file).use { input ->
+        while (remaining > 0L) {
+            val toRead = minOf(buf.size.toLong(), remaining).toInt()
+            val n = input.read(buf, 0, toRead)
+            if (n <= 0) break
+            crc.update(buf, 0, n)
+            remaining -= n
+        }
+    }
+    return crc.value
+}
+
 /**
- * Dialer side of the Stage 4 match-code handshake - mirrors Quick Share's pattern rather than
- * requiring a redundant confirm tap from whoever already deliberately chose this target: the
- * dialer generates the code, sends it, and then just WAITS (showing it for reference, with the
- * option to cancel) while the OTHER device's user is the one who actively has to confirm it
- * matches. [onChannelReady] hands back the live channel immediately so the caller can close it
- * to cancel a still-waiting handshake; [onWaitingForPeer] is fired once the code has been sent,
- * to drive the passive "waiting" UI.
+ * Dialer side of the match-code confirmation handshake.
+ * Sends peerName + 4-digit PIN + intent + sessionId and suspends until accepted/declined or cancelled.
  */
 suspend fun performPinHandshake(
     hostIp: String,
     port: Int,
     myDeviceName: String,
     isPull: Boolean,
+    sessionId: String = UUID.randomUUID().toString(),
     onChannelReady: (SocketChannel) -> Unit,
-    onWaitingForPeer: suspend (pin: String) -> Unit
-): Boolean = kotlinx.coroutines.withContext(Dispatchers.IO) {
+    onWaitingForPeer: suspend (pin: String) -> Unit,
+): Boolean = withContext(Dispatchers.IO) {
     try {
-        val channelToUse = SocketChannel.open()
-        channelToUse.connectBounded(hostIp, port)
-        channelToUse.use { channel ->
-            onChannelReady(channel)
-            channel.socket().soTimeout = HANDSHAKE_TIMEOUT_MS
-            val dout = DataOutputStream(channel.socket().getOutputStream())
-            val din = DataInputStream(channel.socket().getInputStream())
+        val channel = openSocketChannelBounded(hostIp, port, RelayProtocol.HANDSHAKE_TIMEOUT_MS)
+        channel.use { ch ->
+            onChannelReady(ch)
+            val dout = DataOutputStream(BufferedOutputStream(ch.socket().getOutputStream(), 1024))
+            val din = DataInputStream(ch.socket().getInputStream())
             val pin = (1000..9999).random().toString()
-            dout.writeByte(MODE_HANDSHAKE.toInt())
-            dout.writeUTF(myDeviceName)
+            dout.writeByte(RelayProtocol.MODE_HANDSHAKE.toInt())
+            dout.writeUTF(myDeviceName.take(64))
             dout.writeUTF(pin)
             dout.writeUTF(if (isPull) "PULL" else "PUSH")
+            dout.writeUTF(sessionId)
             dout.flush()
             onWaitingForPeer(pin)
-            // Blocking read - this is exactly what a Cancel tap interrupts: closing the
-            // channel from the UI side (see PulseViewModel.cancelPendingHandshake) makes
-            // this throw immediately instead of sitting here until HANDSHAKE_TIMEOUT_MS.
-            try { din.readByte().toInt() == 1 } catch (t: Throwable) { false }
+            try {
+                din.readByte().toInt() == 1
+            } catch (_: Throwable) {
+                false
+            }
         }
-    } catch (t: Throwable) {
+    } catch (_: Throwable) {
         false
     }
 }
 
-private class ProgressAggregator {
-    val items = ConcurrentHashMap<String, FileProgressItem>()
+private class SessionProgressAggregator {
+    private val items = ConcurrentHashMap<String, FileProgressItem>()
+    private val speedTracker = SpeedTracker()
     val flow = MutableStateFlow(TransferProgress())
 
-    @Volatile
-    private var _expectedTotal = -1
-    val expectedTotal: Int get() = _expectedTotal
+    @Volatile private var expectedTotalFiles = 0
+    @Volatile private var expectedTotalBytes = 0L
+    @Volatile private var sessionId = ""
+    @Volatile private var startedAtMs = 0L
+    @Volatile private var activeAttempt = 1
+    @Volatile private var lastEmitMs = 0L
 
-    @Volatile
-    private var lastEmit = 0L
-
-    fun reset() {
+    fun startSession(id: String, totalFiles: Int, totalBytes: Long = 0L, initialItems: List<FileProgressItem> = emptyList()) {
+        sessionId = id
+        expectedTotalFiles = totalFiles
+        expectedTotalBytes = totalBytes
+        startedAtMs = System.currentTimeMillis()
+        activeAttempt = 1
+        lastEmitMs = 0L
         items.clear()
-        _expectedTotal = -1
-        flow.value = TransferProgress()
-    }
-
-    fun initExpectedTotal(n: Int) {
-        if (_expectedTotal < 0) _expectedTotal = n
-    }
-
-    fun update(item: FileProgressItem, force: Boolean = false) {
-        items[item.key] = item
-        val now = System.currentTimeMillis()
-        if (!force && now - lastEmit < PROGRESS_THROTTLE_MS) return
-        lastEmit = now
-        emit()
-    }
-
-    fun emit() {
-        val snapshot = items.values.sortedBy { it.key }
-        val expected = _expectedTotal
-        flow.value = flow.value.copy(
-            files = snapshot,
-            overallBytes = snapshot.sumOf { it.transferredBytes },
-            overallTotal = snapshot.sumOf { it.totalBytes },
-            overallSpeed = snapshot.sumOf { it.speedBytesPerSec },
-            isComplete = expected > 0 && snapshot.size >= expected && snapshot.all { it.isComplete }
+        initialItems.forEach { items[it.key] = it }
+        speedTracker.reset(0L)
+        flow.value = TransferProgress(
+            sessionId = id,
+            files = initialItems,
+            overallTotal = totalBytes,
+            startedAtMs = startedAtMs,
+            activeAttempt = 1,
+            maxAttempts = RelayProtocol.MAX_SESSION_RETRIES,
         )
     }
 
-    fun setError(msg: String) { flow.value = flow.value.copy(error = msg) }
-    fun setConnecting(v: Boolean) { flow.value = flow.value.copy(isConnecting = v) }
+    fun setExpectedTotals(totalFiles: Int, totalBytes: Long) {
+        if (totalFiles > expectedTotalFiles) expectedTotalFiles = totalFiles
+        if (totalBytes > expectedTotalBytes) expectedTotalBytes = totalBytes
+    }
+
+    fun setAttempt(attempt: Int) {
+        activeAttempt = attempt
+        emit(force = true)
+    }
+
+    fun setConnecting(connecting: Boolean) {
+        flow.value = flow.value.copy(isConnecting = connecting)
+    }
+
+    fun updateItem(item: FileProgressItem, force: Boolean = false) {
+        items[item.key] = item
+        val now = System.currentTimeMillis()
+        if (!force && now - lastEmitMs < PROGRESS_THROTTLE_MS) return
+        lastEmitMs = now
+        emit(force = force)
+    }
+
+    fun setError(message: String) {
+        flow.value = flow.value.copy(
+            error = message,
+            isConnecting = false,
+            finishedAtMs = System.currentTimeMillis(),
+            overallSpeed = 0.0,
+        )
+    }
+
+    fun markCompleted() {
+        val snapshot = items.values.sortedBy { it.key }
+        val total = maxOf(expectedTotalBytes, snapshot.sumOf { it.totalBytes })
+        val transferred = snapshot.sumOf { it.transferredBytes }
+        val spd = speedTracker.record(transferred, force = true)
+        flow.value = flow.value.copy(
+            sessionId = sessionId,
+            files = snapshot,
+            overallBytes = total,
+            overallTotal = total,
+            overallSpeed = 0.0,
+            peakSpeed = spd.peakBytesPerSec,
+            speedSamples = spd.samplesMbPerSec,
+            isConnecting = false,
+            isComplete = true,
+            activeAttempt = activeAttempt,
+            verifiedCount = snapshot.count { it.verified },
+            resumedFilesCount = snapshot.count { it.resumedFromBytes > 0L },
+            finishedAtMs = System.currentTimeMillis(),
+            error = null,
+        )
+    }
+
+    fun emit(force: Boolean = false) {
+        val snapshot = items.values.sortedBy { it.key }
+        val totalBytes = maxOf(expectedTotalBytes, snapshot.sumOf { it.totalBytes })
+        val transferredBytes = snapshot.sumOf { it.transferredBytes.coerceAtMost(it.totalBytes) }
+        val spd = speedTracker.record(transferredBytes, force = force)
+        val allDone = expectedTotalFiles > 0 && snapshot.size >= expectedTotalFiles && snapshot.all { it.isComplete }
+        flow.value = flow.value.copy(
+            sessionId = sessionId,
+            files = snapshot,
+            overallBytes = transferredBytes,
+            overallTotal = totalBytes,
+            overallSpeed = if (allDone) 0.0 else spd.currentBytesPerSec,
+            peakSpeed = spd.peakBytesPerSec,
+            speedSamples = spd.samplesMbPerSec,
+            isComplete = allDone && flow.value.error == null,
+            activeAttempt = activeAttempt,
+            maxAttempts = RelayProtocol.MAX_SESSION_RETRIES,
+            verifiedCount = snapshot.count { it.verified },
+            resumedFilesCount = snapshot.count { it.resumedFromBytes > 0L },
+            finishedAtMs = if (allDone) System.currentTimeMillis() else 0L,
+        )
+    }
 }
 
-/** Where received files get written: the app's default folder, or a user-chosen SAF tree. */
-sealed interface ReceiveTarget {
-    data class Plain(val dir: File) : ReceiveTarget
-    data class Tree(val context: Context, val treeUri: Uri) : ReceiveTarget
-}
-
+/**
+ * Hardened server handling both Relay v2 (resumable, CRC32-verified, ACKed) and legacy v1 streams.
+ * All accepted channels are registered inside [registry] so cancellation stops every socket cleanly.
+ */
 class FileReceiveServer(
     private val targetProvider: () -> ReceiveTarget,
-    /** Called (synchronously, on a background pool thread) when an accepted connection
-     *  declares MODE_PULL - i.e. someone scanned this device's QR and wants to pull our
-     *  queued files rather than push us theirs. The callback owns the channel from this
-     *  point: it must write the cart (or nothing, if empty) and the channel will be closed
-     *  automatically once it returns. */
-    private val onPullRequested: (SocketChannel) -> Unit = {},
-    /** Called when an accepted connection declares MODE_HANDSHAKE - the pre-transfer match-code
-     *  confirm step (Stage 4). Receives the code, the dialer's device name, and whether they're
-     *  requesting to pull (vs push); should surface a confirm/decline UI to the local user and
-     *  suspend until they respond (or time out). Default auto-declines, so nothing can slip
-     *  through unconfirmed if this isn't wired up. */
-    private val onHandshakeRequested: suspend (pin: String, peerName: String, isPullIntent: Boolean) -> Boolean =
-        { _, _, _ -> false }
+    private val optionsProvider: () -> TransferOptions = { TransferOptions() },
+    private val registry: SessionControlRegistry = SessionControlRegistry(),
+    private val onSessionStarted: (sessionId: String, peerIp: String, isPullResponse: Boolean) -> Unit = { _, _, _ -> },
+    private val onPullRequested: (sessionId: String, channel: SocketChannel, verifyChecksum: Boolean, allowResume: Boolean) -> Unit = { _, _, _, _ -> },
+    private val onHandshakeRequested: suspend (pin: String, peerName: String, isPullIntent: Boolean, sessionId: String) -> Boolean = { _, _, _, _ -> false },
+    private val onStreamCountChanged: (Int) -> Unit = {},
 ) {
-    private val aggregator = ProgressAggregator()
+    private val aggregator = SessionProgressAggregator()
     val progress: StateFlow<TransferProgress> = aggregator.flow.asStateFlow()
 
     private val _isListening = MutableStateFlow(false)
     val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
+
     private val _senderConnected = MutableStateFlow(false)
     val senderConnected: StateFlow<Boolean> = _senderConnected.asStateFlow()
-    /** The IP of whoever last connected to this device, kept around after their connection
-     *  closes (not cleared on every disconnect the way senderConnected is) so the UI can
-     *  offer "send files to them too" for a while after - see PulseViewModel.connectedPeerIp.
-     *  Only cleared by an explicit reset (the app's own panic-button disconnect). */
+
     private val _lastPeerIp = MutableStateFlow<String?>(null)
     val lastPeerIp: StateFlow<String?> = _lastPeerIp.asStateFlow()
 
-    @Volatile private var serverChannel: ServerSocketChannel? = null
-    @Volatile private var running = false
-    @Volatile private var activeChannel: SocketChannel? = null
-    // A single shared flag rather than per-connection state - correct for this app's normal
-    // one-sender-at-a-time usage, but if multiple sends were ever accepted concurrently, a
-    // deliberate disconnect of one would mislabel the others' errors as "Cancelled" too. Not
-    // worth the bookkeeping for a case that doesn't currently happen.
-    @Volatile private var cancelledByUser = false
-    private val pool = Executors.newCachedThreadPool()
-    private val activeStreams = AtomicLong(0)
+    private val _activeSessionId = MutableStateFlow<String?>(null)
+    val activeSessionId: StateFlow<String?> = _activeSessionId.asStateFlow()
 
-    /** Closes whatever connection is currently being received from, if any - the receiving
-     *  side's equivalent of cancelling a send. Deliberately doesn't touch [running]/[stop] at
-     *  all: this device stays listening for the next connection, only the current one is torn
-     *  down. Backs the Cancel action on the Transferring screen for a passive (someone pushed
-     *  to me) receive - previously that button only ever cancelled [PulseViewModel]'s own
-     *  transferJob, which is never even set for this case, so Cancel silently did nothing. */
-    fun disconnectCurrent() {
-        cancelledByUser = true
-        try { activeChannel?.close() } catch (_: Exception) {
+    @Volatile private var serverChannel: ServerSocketChannelHolder? = null
+    @Volatile private var running = false
+    private val pool = Executors.newCachedThreadPool()
+    private val activeStreams = AtomicInteger(0)
+
+    // Simple wrapper to keep close clean across restarts
+    private class ServerSocketChannelHolder(val channel: java.nio.channels.ServerSocketChannel)
+
+    fun disconnectSession(sessionId: String? = null) {
+        val id = sessionId ?: _activeSessionId.value
+        if (id != null) {
+            registry.cancel(id)
+        } else {
+            registry.cancelAll()
         }
     }
 
     fun start(onFileReceived: (String, String, Long) -> Unit) {
         if (running) return
         running = true
-        aggregator.reset()
         (targetProvider() as? ReceiveTarget.Plain)?.dir?.mkdirs()
         Thread {
             try {
-                val server = ServerSocketChannel.open()
+                val server = java.nio.channels.ServerSocketChannel.open()
                 server.socket().reuseAddress = true
                 server.socket().bind(InetSocketAddress(TRANSFER_PORT))
-                serverChannel = server
+                serverChannel = ServerSocketChannelHolder(server)
                 _isListening.value = true
+
                 while (running) {
-                    val client = try { server.accept() } catch (e: Exception) {
-                        if (running) aggregator.setError(e.message ?: "Listener error")
+                    val client = try {
+                        server.accept()
+                    } catch (e: Exception) {
+                        if (running) aggregator.setError(e.message ?: "Listener stopped")
                         break
                     }
-                    val s = client.socket()
-                    s.tcpNoDelay = true
-                    s.receiveBufferSize = SOCKET_BUF
-                    activeStreams.incrementAndGet()
+                    val socket = client.socket()
+                    socket.tcpNoDelay = true
+                    socket.keepAlive = true
+                    socket.receiveBufferSize = RelayProtocol.SOCKET_BUFFER_BYTES
+                    socket.soTimeout = RelayProtocol.SOCKET_READ_TIMEOUT_MS
+                    val peerIp = socket.inetAddress?.hostAddress ?: ""
+                    if (peerIp.isNotBlank()) _lastPeerIp.value = peerIp
+
+                    val streamCount = activeStreams.incrementAndGet()
                     _senderConnected.value = true
-                    activeChannel = client
-                    cancelledByUser = false
-                    s.inetAddress?.hostAddress?.let { _lastPeerIp.value = it }
+                    onStreamCountChanged(streamCount)
+
                     pool.execute {
+                        var streamSessionId = ""
                         try {
                             client.use { ch ->
-                                val din = DataInputStream(ch.socket().getInputStream())
+                                val din = DataInputStream(BufferedInputStream(ch.socket().getInputStream(), 64 * 1024))
                                 when (din.readByte()) {
-                                    MODE_PULL -> onPullRequested(ch)
-                                    MODE_HANDSHAKE -> handleHandshake(ch, din)
-                                    else -> receiveFilesInto(ch, din, onFileReceived) // MODE_PUSH (default)
+                                    RelayProtocol.MODE_HANDSHAKE -> handleHandshake(ch, din)
+                                    RelayProtocol.MODE_PULL_V2 -> {
+                                        streamSessionId = din.readUTF()
+                                        val verifyChecksum = din.readByte().toInt() == 1
+                                        val allowResume = din.readByte().toInt() == 1
+                                        registry.markActive(streamSessionId)
+                                        registry.register(streamSessionId, ch)
+                                        _activeSessionId.value = streamSessionId
+                                        onSessionStarted(streamSessionId, peerIp, true)
+                                        onPullRequested(streamSessionId, ch, verifyChecksum, allowResume)
+                                    }
+                                    RelayProtocol.MODE_PULL_LEGACY -> {
+                                        streamSessionId = UUID.randomUUID().toString()
+                                        registry.markActive(streamSessionId)
+                                        registry.register(streamSessionId, ch)
+                                        onSessionStarted(streamSessionId, peerIp, true)
+                                        onPullRequested(streamSessionId, ch, false, false)
+                                    }
+                                    RelayProtocol.MODE_PUSH_V2 -> {
+                                        streamSessionId = din.readUTF()
+                                        if (_activeSessionId.value != streamSessionId) {
+                                            _activeSessionId.value = streamSessionId
+                                            registry.markActive(streamSessionId)
+                                            onSessionStarted(streamSessionId, peerIp, false)
+                                        }
+                                        registry.register(streamSessionId, ch)
+                                        receiveV2(ch, din, streamSessionId, onFileReceived)
+                                    }
+                                    else -> {
+                                        streamSessionId = UUID.randomUUID().toString()
+                                        _activeSessionId.value = streamSessionId
+                                        registry.markActive(streamSessionId)
+                                        registry.register(streamSessionId, ch)
+                                        onSessionStarted(streamSessionId, peerIp, false)
+                                        receiveLegacy(ch, din, streamSessionId, onFileReceived)
+                                    }
                                 }
                             }
                         } catch (t: Throwable) {
-                            // A deliberate disconnectCurrent() surfaces here as a plain closed-
-                            // channel IOException same as any other dropped connection would -
-                            // cancelledByUser is what tells the two apart for the error message.
-                            aggregator.setError(if (cancelledByUser) "Cancelled" else (t.message ?: "Receive failed"))
+                            if (streamSessionId.isNotBlank() && registry.isCancelled(streamSessionId)) {
+                                aggregator.setError("Cancelled")
+                            } else if (streamSessionId.isNotBlank()) {
+                                aggregator.setError(t.message ?: "Connection interrupted")
+                            }
                         } finally {
-                            if (activeStreams.decrementAndGet() == 0L) _senderConnected.value = false
-                            activeChannel = null
+                            if (streamSessionId.isNotBlank()) registry.unregister(streamSessionId, client)
+                            val remaining = activeStreams.decrementAndGet().coerceAtLeast(0)
+                            onStreamCountChanged(remaining)
+                            if (remaining == 0) _senderConnected.value = false
                         }
                     }
                 }
             } catch (e: Exception) {
-                aggregator.setError(e.message ?: "Failed to start listener")
+                aggregator.setError(e.message ?: "Failed to start receive listener")
             } finally {
                 _isListening.value = false
             }
-        }.apply { isDaemon = true }.start()
+        }.apply { isDaemon = true; name = "RelayReceiveServer" }.start()
     }
 
-    /** Acceptor side of the Stage 4 match-code handshake: reads the dialer's name + code +
-     *  intent, blocks (via runBlocking - safe here, we're already on a background pool
-     *  thread) until the local user confirms or declines, and writes the answer back. This
-     *  connection is handshake-only; it's always closed right after by the caller's
-     *  `client.use { }`, regardless of the answer. */
     private fun handleHandshake(channel: SocketChannel, din: DataInputStream) {
         val peerName = din.readUTF()
         val pin = din.readUTF()
         val isPullIntent = din.readUTF() == "PULL"
+        val sessionId = runCatching { din.readUTF() }.getOrDefault(UUID.randomUUID().toString())
         val confirmed = try {
-            kotlinx.coroutines.runBlocking { onHandshakeRequested(pin, peerName, isPullIntent) }
+            kotlinx.coroutines.runBlocking { onHandshakeRequested(pin, peerName, isPullIntent, sessionId) }
         } catch (_: Throwable) {
             false
         }
-        try {
+        runCatching {
             val dout = DataOutputStream(channel.socket().getOutputStream())
             dout.writeByte(if (confirmed) 1 else 0)
             dout.flush()
-        } catch (_: Exception) {
-            // Dialer already gone (they may have hit their own timeout) - nothing to do.
         }
     }
 
-    /**
-     * CLIENT-initiated pull: connects out to [hostIp]:[port], declares MODE_PULL, then reads
-     * whatever the far end pushes back down the same channel using the normal receive format.
-     * This is what a device does after scanning another device's "I have files" QR code -
-     * the roles on the wire (who reads vs writes) are unchanged from a normal push; only who
-     * dialed the connection is reversed, via the leading mode byte.
-     */
-    suspend fun pullFrom(hostIp: String, port: Int, onFileReceived: (String, String, Long) -> Unit): Boolean =
-        kotlinx.coroutines.withContext(Dispatchers.IO) {
-            aggregator.reset()
-            _senderConnected.value = true
-            try {
-                openWithRetry(hostIp, port).use { channel ->
-                    val socket = channel.socket()
-                    socket.tcpNoDelay = true
-                    socket.receiveBufferSize = SOCKET_BUF
-                    val dout = DataOutputStream(socket.getOutputStream())
-                    dout.writeByte(MODE_PULL.toInt())
-                    dout.flush()
-                    val din = DataInputStream(socket.getInputStream())
-                    receiveFilesInto(channel, din, onFileReceived)
+    suspend fun pullFrom(
+        sessionId: String,
+        hostIp: String,
+        port: Int,
+        options: TransferOptions = optionsProvider(),
+        onAttemptChanged: (Int) -> Unit = {},
+        onFileReceived: (String, String, Long) -> Unit,
+    ): Boolean = withContext(Dispatchers.IO) {
+        _activeSessionId.value = sessionId
+        registry.markActive(sessionId)
+        aggregator.startSession(sessionId, totalFiles = 0)
+        aggregator.setConnecting(true)
+        _senderConnected.value = true
+
+        var lastError: Throwable? = null
+        try {
+            for (attempt in 1..RelayProtocol.MAX_SESSION_RETRIES) {
+                currentCoroutineContext().ensureActive()
+                if (registry.isCancelled(sessionId)) {
+                    aggregator.setError("Cancelled")
+                    return@withContext false
                 }
-                aggregator.emit()
-                true
-            } catch (c: kotlinx.coroutines.CancellationException) {
-                aggregator.setError("Cancelled")
-                false
+                aggregator.setAttempt(attempt)
+                onAttemptChanged(attempt)
+                try {
+                    openSocketChannelBounded(hostIp, port).use { channel ->
+                        registry.register(sessionId, channel)
+                        try {
+                            aggregator.setConnecting(false)
+                            val dout = DataOutputStream(BufferedOutputStream(channel.socket().getOutputStream(), 16 * 1024))
+                            dout.writeByte(RelayProtocol.MODE_PULL_V2.toInt())
+                            dout.writeUTF(sessionId)
+                            dout.writeByte(if (options.verifyChecksum) 1 else 0)
+                            dout.writeByte(if (options.allowResume) 1 else 0)
+                            dout.flush()
+
+                            val din = DataInputStream(BufferedInputStream(channel.socket().getInputStream(), 64 * 1024))
+                            val incomingSession = din.readUTF()
+                            receiveV2(channel, din, incomingSession.ifBlank { sessionId }, onFileReceived)
+                        } finally {
+                            registry.unregister(sessionId, channel)
+                        }
+                    }
+                    aggregator.markCompleted()
+                    return@withContext true
+                } catch (c: CancellationException) {
+                    aggregator.setError("Cancelled")
+                    return@withContext false
+                } catch (t: Throwable) {
+                    lastError = t
+                    if (registry.isCancelled(sessionId)) {
+                        aggregator.setError("Cancelled")
+                        return@withContext false
+                    }
+                    if (attempt < RelayProtocol.MAX_SESSION_RETRIES) {
+                        delay(RelayProtocol.CONNECT_RETRY_BASE_MS * attempt * 2)
+                    }
+                }
+            }
+            aggregator.setError(lastError?.message ?: "Pull failed")
+            false
+        } finally {
+            _senderConnected.value = false
+        }
+    }
+
+    private fun receiveV2(
+        channel: SocketChannel,
+        din: DataInputStream,
+        sessionId: String,
+        onFileReceived: (String, String, Long) -> Unit,
+    ) {
+        val totalFiles = din.readInt()
+        val totalBytes = din.readLong()
+        val streamFileCount = din.readInt()
+        val verifyChecksum = din.readByte().toInt() == 1
+        val allowResume = din.readByte().toInt() == 1
+
+        if (aggregator.flow.value.sessionId != sessionId) {
+            aggregator.startSession(sessionId, totalFiles, totalBytes)
+        } else {
+            aggregator.setExpectedTotals(totalFiles, totalBytes)
+        }
+        val dout = DataOutputStream(BufferedOutputStream(channel.socket().getOutputStream(), 4096))
+        val target = targetProvider()
+
+        repeat(streamFileCount) {
+            if (registry.isCancelled(sessionId)) throw IOException("Cancelled")
+            val relPath = sanitizeRelativePath(din.readUTF())
+            val size = din.readLong().coerceAtLeast(0L)
+            val key = relPath
+
+            // Resume negotiation (supported on plain filesystem targets)
+            val partFile = if (allowResume && target is ReceiveTarget.Plain) {
+                tempPartFile(target.dir, sessionId, relPath)
+            } else null
+
+            val existingBytes = if (partFile != null && partFile.exists() && partFile.length() in 1L..size) {
+                partFile.length()
+            } else 0L
+
+            val resumeStatus = when {
+                existingBytes == size && size > 0L -> RelayProtocol.RESUME_ALREADY_DONE
+                existingBytes > 0L -> RelayProtocol.RESUME_FROM_OFFSET
+                else -> RelayProtocol.RESUME_FRESH
+            }
+
+            dout.writeByte(resumeStatus.toInt())
+            dout.writeLong(existingBytes)
+            dout.flush()
+
+            val displayName = relPath.substringAfterLast('/')
+            val crc = CRC32()
+            var received = existingBytes
+            var savedPath = ""
+            val startTime = System.currentTimeMillis()
+
+            aggregator.updateItem(
+                FileProgressItem(
+                    key = key,
+                    name = displayName,
+                    totalBytes = size,
+                    transferredBytes = received,
+                    resumedFromBytes = existingBytes,
+                    status = if (existingBytes > 0L) FileTransferStatus.RESUMING else FileTransferStatus.TRANSFERRING,
+                ),
+                force = true,
+            )
+
+            try {
+                if (partFile != null && target is ReceiveTarget.Plain) {
+                    if (existingBytes > 0L && verifyChecksum) {
+                        crc.update(byteArrayOf()) // no-op guard
+                        val preCrc = computeFileCrcPrefix(partFile, existingBytes)
+                        // Re-compute by feeding through buffered stream if resuming with checksum
+                        crc.reset()
+                        val buf = ByteArray(64 * 1024)
+                        var left = existingBytes
+                        FileInputStream(partFile).use { pre ->
+                            while (left > 0L) {
+                                val r = pre.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+                                if (r <= 0) break
+                                crc.update(buf, 0, r)
+                                left -= r
+                            }
+                        }
+                        @Suppress("UNUSED_VARIABLE") val ignored = preCrc
+                    }
+
+                    if (resumeStatus != RelayProtocol.RESUME_ALREADY_DONE) {
+                        RandomAccessFile(partFile, "rw").use { raf ->
+                            raf.seek(existingBytes)
+                            val buffer = ByteArray(RelayProtocol.CHUNK_BYTES)
+                            while (received < size) {
+                                if (registry.isCancelled(sessionId)) throw IOException("Cancelled")
+                                val toRead = minOf(buffer.size.toLong(), size - received).toInt()
+                                val n = din.read(buffer, 0, toRead)
+                                if (n <= 0) throw IOException("Connection dropped while receiving $displayName")
+                                raf.write(buffer, 0, n)
+                                if (verifyChecksum) crc.update(buffer, 0, n)
+                                received += n
+                                val elapsed = ((System.currentTimeMillis() - startTime).coerceAtLeast(1L)) / 1000.0
+                                aggregator.updateItem(
+                                    FileProgressItem(
+                                        key = key,
+                                        name = displayName,
+                                        totalBytes = size,
+                                        transferredBytes = received,
+                                        resumedFromBytes = existingBytes,
+                                        speedBytesPerSec = (received - existingBytes) / elapsed,
+                                        status = FileTransferStatus.TRANSFERRING,
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    val expectedCrc = din.readLong()
+                    aggregator.updateItem(
+                        FileProgressItem(
+                            key = key,
+                            name = displayName,
+                            totalBytes = size,
+                            transferredBytes = size,
+                            resumedFromBytes = existingBytes,
+                            status = FileTransferStatus.VERIFYING,
+                        ),
+                        force = true,
+                    )
+
+                    if (verifyChecksum && crc.value != expectedCrc) {
+                        runCatching { partFile.delete() }
+                        dout.writeByte(RelayProtocol.ACK_CHECKSUM_FAIL.toInt())
+                        dout.flush()
+                        throw IOException("Checksum mismatch for $displayName")
+                    }
+
+                    val destFile = uniquePlainFile(target.dir, relPath)
+                    if (!partFile.renameTo(destFile)) {
+                        partFile.copyTo(destFile, overwrite = true)
+                        partFile.delete()
+                    }
+                    savedPath = destFile.absolutePath
+                } else {
+                    // Safe SAF OutputStream path (never casts to FileOutputStream!)
+                    val (out, uriStr) = openSinkSafely(target, relPath)
+                    savedPath = uriStr
+                    var completed = false
+                    try {
+                        BufferedOutputStream(out, RelayProtocol.CHUNK_BYTES).use { bos ->
+                            val buffer = ByteArray(RelayProtocol.CHUNK_BYTES)
+                            while (received < size) {
+                                if (registry.isCancelled(sessionId)) throw IOException("Cancelled")
+                                val toRead = minOf(buffer.size.toLong(), size - received).toInt()
+                                val n = din.read(buffer, 0, toRead)
+                                if (n <= 0) throw IOException("Connection dropped while receiving $displayName")
+                                bos.write(buffer, 0, n)
+                                if (verifyChecksum) crc.update(buffer, 0, n)
+                                received += n
+                                val elapsed = ((System.currentTimeMillis() - startTime).coerceAtLeast(1L)) / 1000.0
+                                aggregator.updateItem(
+                                    FileProgressItem(
+                                        key = key,
+                                        name = displayName,
+                                        totalBytes = size,
+                                        transferredBytes = received,
+                                        speedBytesPerSec = received / elapsed,
+                                        status = FileTransferStatus.TRANSFERRING,
+                                    )
+                                )
+                            }
+                            bos.flush()
+                            completed = (received == size)
+                        }
+                    } finally {
+                        if (!completed) deletePartialSafSink(target, savedPath)
+                    }
+
+                    val expectedCrc = din.readLong()
+                    if (verifyChecksum && crc.value != expectedCrc) {
+                        deletePartialSafSink(target, savedPath)
+                        dout.writeByte(RelayProtocol.ACK_CHECKSUM_FAIL.toInt())
+                        dout.flush()
+                        throw IOException("Checksum mismatch for $displayName")
+                    }
+                }
+
+                dout.writeByte(RelayProtocol.ACK_OK.toInt())
+                dout.flush()
+                aggregator.updateItem(
+                    FileProgressItem(
+                        key = key,
+                        name = displayName,
+                        totalBytes = size,
+                        transferredBytes = size,
+                        resumedFromBytes = existingBytes,
+                        isComplete = true,
+                        verified = verifyChecksum,
+                        status = FileTransferStatus.VERIFIED,
+                    ),
+                    force = true,
+                )
+                onFileReceived(relPath, savedPath, size)
             } catch (t: Throwable) {
-                aggregator.setError(t.message ?: "Pull failed")
-                false
-            } finally {
-                _senderConnected.value = false
+                aggregator.updateItem(
+                    FileProgressItem(
+                        key = key,
+                        name = displayName,
+                        totalBytes = size,
+                        transferredBytes = received,
+                        resumedFromBytes = existingBytes,
+                        status = if (registry.isCancelled(sessionId)) FileTransferStatus.CANCELLED else FileTransferStatus.FAILED,
+                        error = t.message,
+                    ),
+                    force = true,
+                )
+                runCatching {
+                    dout.writeByte(RelayProtocol.ACK_IO_ERROR.toInt())
+                    dout.flush()
+                }
+                throw t
             }
         }
+        aggregator.emit(force = true)
+    }
 
-    /** Shared by both the server-accept (MODE_PUSH) path and the client-initiated [pullFrom]
-     *  path - reads the standard totalCount/fileCount/file-data stream and writes it to
-     *  whatever [targetProvider] currently points at. Caller owns the channel's lifecycle. */
-    private fun receiveFilesInto(channel: SocketChannel, din: DataInputStream, onFileReceived: (String, String, Long) -> Unit) {
+    /** Backwards-compatible reader for older MODE_PUSH (v1) senders. */
+    private fun receiveLegacy(
+        channel: SocketChannel,
+        din: DataInputStream,
+        sessionId: String,
+        onFileReceived: (String, String, Long) -> Unit,
+    ) {
         val totalCount = din.readInt()
-        aggregator.initExpectedTotal(totalCount)
         val fileCount = din.readInt()
+        aggregator.startSession(sessionId, totalCount)
+        val target = targetProvider()
         repeat(fileCount) {
+            if (registry.isCancelled(sessionId)) throw IOException("Cancelled")
             val nameLen = din.readInt().coerceIn(0, 4096)
             val nameBytes = ByteArray(nameLen)
             din.readFully(nameBytes)
             val relPath = sanitizeRelativePath(String(nameBytes, StandardCharsets.UTF_8))
-            val size = din.readLong()
-            val key = "${channel.hashCode()}_$relPath"
+            val size = din.readLong().coerceAtLeast(0L)
+            val displayName = relPath.substringAfterLast('/')
+            val (out, savedPath) = openSinkSafely(target, relPath)
+            var pos = 0L
             val startTime = System.currentTimeMillis()
-
-            val (outputStream, savedPath) = openSink(relPath)
-            var completedFully = false
+            var completed = false
             try {
-                (outputStream as FileOutputStream).channel.use { fc ->
-                    var pos = 0L
+                BufferedOutputStream(out, RelayProtocol.CHUNK_BYTES).use { bos ->
+                    val buffer = ByteArray(RelayProtocol.CHUNK_BYTES)
                     while (pos < size) {
-                        val toRead = minOf(CHUNK_SIZE.toLong(), size - pos)
-                        val n = fc.transferFrom(channel, pos, toRead)
+                        if (registry.isCancelled(sessionId)) throw IOException("Cancelled")
+                        val n = din.read(buffer, 0, minOf(buffer.size.toLong(), size - pos).toInt())
                         if (n <= 0) break
+                        bos.write(buffer, 0, n)
                         pos += n
-                        val elapsed = (System.currentTimeMillis() - startTime).coerceAtLeast(1) / 1000.0
-                        aggregator.update(FileProgressItem(key, relPath, size, pos, pos / elapsed))
+                        val elapsed = ((System.currentTimeMillis() - startTime).coerceAtLeast(1L)) / 1000.0
+                        aggregator.updateItem(
+                            FileProgressItem(relPath, displayName, size, pos, speedBytesPerSec = pos / elapsed, status = FileTransferStatus.TRANSFERRING)
+                        )
                     }
-                    completedFully = pos == size
+                    bos.flush()
+                    completed = pos == size
                 }
             } finally {
-                if (!completedFully) {
-                    // The connection dropped, or the sender bailed, mid-file. Leaving a
-                    // truncated file on disk AND telling the user (and history) it arrived
-                    // fine would be silent data loss - the previous version of this code did
-                    // exactly that. Delete the partial write and fail the whole receive
-                    // attempt instead of quietly recording a corrupt file as "complete."
-                    deletePartialSink(relPath, savedPath)
-                }
+                if (!completed) deletePartialSafSink(target, savedPath)
             }
-            if (!completedFully) {
-                throw java.io.IOException("Connection dropped while receiving \"$relPath\" ($size bytes expected)")
-            }
-            aggregator.update(FileProgressItem(key, relPath, size, size, 0.0, isComplete = true), force = true)
+            if (!completed) throw IOException("Connection dropped while receiving $displayName")
+            aggregator.updateItem(
+                FileProgressItem(relPath, displayName, size, size, isComplete = true, verified = false, status = FileTransferStatus.VERIFIED),
+                force = true,
+            )
             onFileReceived(relPath, savedPath, size)
         }
+        aggregator.emit(force = true)
     }
 
-    /** Cleans up a truncated write after a dropped connection - see the completedFully check
-     *  in [receiveFilesInto]. Best-effort: if this can't delete it either, that's logged via
-     *  the caller's IOException, not swallowed silently. */
-    private fun deletePartialSink(relPath: String, savedPath: String) {
-        try {
-            when (val t = targetProvider()) {
-                is ReceiveTarget.Plain -> File(savedPath).takeIf { it.exists() }?.delete()
-                is ReceiveTarget.Tree -> {
-                    try {
-                        androidx.documentfile.provider.DocumentFile.fromSingleUri(t.context, Uri.parse(savedPath))?.delete()
-                    } catch (_: Exception) {
-                    }
-                }
-            }
-        } catch (_: Exception) {
-            // Best-effort cleanup only - the IOException thrown right after this already
-            // fails the transfer and surfaces an error either way.
-        }
-    }
-
-    /** Opens an output stream for [relPath] under whichever [target] is configured, returning where it landed. */
-    private fun openSink(relPath: String): Pair<java.io.OutputStream, String> {
-        return when (val t = targetProvider()) {
+    private fun openSinkSafely(target: ReceiveTarget, relPath: String): Pair<OutputStream, String> =
+        when (target) {
             is ReceiveTarget.Plain -> {
-                val destFile = uniquePlainFile(t.dir, relPath)
-                FileOutputStream(destFile) to destFile.absolutePath
+                val dest = uniquePlainFile(target.dir, relPath)
+                FileOutputStream(dest) to dest.absolutePath
             }
             is ReceiveTarget.Tree -> {
-                val leaf = SafFileWriter.createUniqueFile(t.context, t.treeUri, relPath)
-                val stream = t.context.contentResolver.openOutputStream(leaf.uri, "w")
-                    ?: throw java.io.IOException("Could not open output stream for $relPath")
+                val leaf = SafFileWriter.createUniqueFile(target.context, target.treeUri, relPath)
+                val stream = target.context.contentResolver.openOutputStream(leaf.uri, "w")
+                    ?: throw IOException("Could not open output stream for $relPath")
                 stream to leaf.uri.toString()
             }
         }
-    }
 
-    /** Sanitizes each path segment of a possibly-nested relative path (e.g. "Trip/IMG_1.jpg"). */
-    private fun sanitizeRelativePath(raw: String): String {
-        val segments = raw.split('/', '\\')
-            .map { it.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim() }
-            .filter { it.isNotBlank() && it != "." && it != ".." }
-        return if (segments.isEmpty()) "received_file" else segments.joinToString("/")
-    }
-
-    private fun uniquePlainFile(dir: File, relPath: String): File {
-        val destination = File(dir, relPath)
-        destination.parentFile?.mkdirs()
-        if (!destination.exists()) return destination
-        val name = destination.name
-        val parent = destination.parentFile ?: dir
-        val dot = name.lastIndexOf('.')
-        val base = if (dot > 0) name.substring(0, dot) else name
-        val ext = if (dot > 0) name.substring(dot) else ""
-        var i = 1
-        var candidate = File(parent, "$base ($i)$ext")
-        while (candidate.exists()) { i++; candidate = File(parent, "$base ($i)$ext") }
-        return candidate
+    private fun deletePartialSafSink(target: ReceiveTarget, savedPath: String) {
+        runCatching {
+            when (target) {
+                is ReceiveTarget.Plain -> File(savedPath).takeIf { it.exists() }?.delete()
+                is ReceiveTarget.Tree -> DocumentFile.fromSingleUri(target.context, Uri.parse(savedPath))?.delete()
+            }
+        }
     }
 
     fun stop() {
         running = false
-        try { serverChannel?.close() } catch (_: Exception) {}
+        registry.cancelAll()
+        runCatching { serverChannel?.channel?.close() }
         serverChannel = null
         _isListening.value = false
         _senderConnected.value = false
     }
 
-    /** Called from the app's panic-button reset - unlike [stop], receiving itself keeps
-     *  running; this only clears the "send files back to them" affordance so a stale peer
-     *  from before the reset doesn't linger in the UI. */
     fun clearLastPeer() {
         _lastPeerIp.value = null
+        _activeSessionId.value = null
     }
 }
 
-class FileSenderClient(private val context: Context) {
-    private val aggregator = ProgressAggregator()
+/**
+ * Hardened sender using RelayProtocol v2 with resumable offsets, CRC32 integrity verification,
+ * per-file receiver ACK, bounded automatic retry on dropped sockets, and full session cancellation.
+ */
+class FileSenderClient(
+    private val context: Context,
+    private val registry: SessionControlRegistry = SessionControlRegistry(),
+    private val onStreamCountChanged: (Int) -> Unit = {},
+) {
+    private val aggregator = SessionProgressAggregator()
     val progress: StateFlow<TransferProgress> = aggregator.flow.asStateFlow()
+    private val activeStreams = AtomicInteger(0)
 
-    suspend fun send(hostIp: String, files: List<SendableFile>): Boolean = coroutineScope {
+    suspend fun send(
+        sessionId: String,
+        hostIp: String,
+        port: Int = TRANSFER_PORT,
+        files: List<SendableFile>,
+        options: TransferOptions = TransferOptions(),
+        onAttemptChanged: (Int) -> Unit = {},
+    ): Boolean = coroutineScope {
         if (files.isEmpty()) return@coroutineScope false
-        aggregator.reset()
-        aggregator.initExpectedTotal(files.size)   // ← FIXED HERE
+        registry.markActive(sessionId)
+
+        val totalBytes = files.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+        val initialItems = files.map {
+            FileProgressItem(
+                key = it.wirePath,
+                name = it.name,
+                totalBytes = it.sizeBytes.coerceAtLeast(0L),
+                status = FileTransferStatus.QUEUED,
+            )
+        }
+        aggregator.startSession(sessionId, files.size, totalBytes, initialItems)
         aggregator.setConnecting(true)
-        aggregator.emit()
 
-        try {
-            val groupCount = minOf(PARALLEL_STREAMS, files.size)
+        val completedKeys = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+        var lastError: Throwable? = null
+
+        for (attempt in 1..RelayProtocol.MAX_SESSION_RETRIES) {
+            if (registry.isCancelled(sessionId)) {
+                aggregator.setError("Cancelled")
+                return@coroutineScope false
+            }
+            aggregator.setAttempt(attempt)
+            onAttemptChanged(attempt)
+
+            val remainingFiles = files.filter { it.wirePath !in completedKeys }
+            if (remainingFiles.isEmpty()) break
+
+            val groupCount = minOf(PARALLEL_STREAMS, remainingFiles.size)
             val groups = Array(groupCount) { mutableListOf<SendableFile>() }
-            files.forEachIndexed { i, f -> groups[i % groupCount].add(f) }
+            remainingFiles.forEachIndexed { idx, f -> groups[idx % groupCount].add(f) }
 
-            // Every group already catches its own errors and resolves to a Boolean, but
-            // awaiting on Dispatchers.IO can still surface a CancellationException (e.g. the
-            // screen was left mid-transfer) or, in the worst case, an OutOfMemoryError from a
-            // huge file. Neither should ever crash the whole app - just report the failure.
-            val results = groups.map { group ->
-                async(Dispatchers.IO) { sendGroup(hostIp, files.size, group) }
-            }.map { runCatching { it.await() }.getOrDefault(false) }
-
-            aggregator.setConnecting(false)
-            val success = results.all { it }
-            aggregator.emit()
-            success
-        } catch (c: kotlinx.coroutines.CancellationException) {
-            // Reported through the same error slot as a real failure (there's no separate
-            // "cancelled" terminal state), but with an honest, human message instead of
-            // whatever CancellationException's own internal message happens to be.
-            aggregator.setConnecting(false)
-            aggregator.setError("Cancelled")
-            aggregator.emit()
-            false
-        } catch (t: Throwable) {
-            aggregator.setConnecting(false)
-            aggregator.setError(t.message ?: "Transfer failed")
-            aggregator.emit()
-            false
-        }
-    }
-
-    /** Used when this device scans another device's QR and that QR belongs to a sender who
-     *  is waiting to be pulled from - see [FileReceiveServer.pullFrom] and [FileReceiveServer]'s
-     *  onPullRequested callback for the other end of this handshake. Not used by [send]/[sendGroup]. */
-    fun pushOverAcceptedChannel(channel: SocketChannel, files: List<SendableFile>): Boolean {
-        if (files.isEmpty()) return false
-        aggregator.reset()
-        aggregator.initExpectedTotal(files.size)
-        aggregator.emit()
-        return try {
-            writeFiles(channel, files.size, files)
-        } catch (t: Throwable) {
-            aggregator.setError(t.message ?: "Transfer failed")
-            false
-        }
-    }
-
-    private fun sendGroup(hostIp: String, totalCount: Int, files: List<SendableFile>): Boolean {
-        return try {
-            openWithRetry(hostIp, TRANSFER_PORT).use { channel ->
-                val socket = channel.socket()
-                socket.tcpNoDelay = true
-                socket.sendBufferSize = SOCKET_BUF
-                // Mode byte first - see the MODE_PUSH/MODE_PULL doc comment near the top of this
-                // file. This is the normal "I'm sending you files" declaration; every existing
-                // send path (peer-list connect, or scanning someone's old-style receive QR)
-                // still goes through here unchanged.
-                DataOutputStream(socket.getOutputStream()).also {
-                    it.writeByte(MODE_PUSH.toInt())
-                    it.flush()
-                }
-                writeFiles(channel, totalCount, files)
-            }
-        } catch (t: Throwable) {
-            aggregator.setError(t.message ?: "Transfer failed")
-            false
-        }
-    }
-
-    /** Shared by [sendGroup] (which opens its own outbound connection) and
-     *  [pushOverAcceptedChannel] (which reuses a connection someone else already opened to
-     *  request a pull) - writes the standard totalCount/fileCount/file-data stream. */
-    private fun writeFiles(channel: SocketChannel, totalCount: Int, files: List<SendableFile>): Boolean {
-        return try {
-            val socket = channel.socket()
-            val dout = DataOutputStream(java.io.BufferedOutputStream(socket.getOutputStream(), 64 * 1024))
-            dout.writeInt(totalCount)
-            dout.writeInt(files.size)
-            dout.flush()
-
-            for (file in files) {
-                val wireName = file.relativePath ?: file.name
-                val nameBytes = wireName.toByteArray(StandardCharsets.UTF_8)
-                dout.writeInt(nameBytes.size)
-                dout.write(nameBytes)
-                dout.writeLong(file.sizeBytes)
-                dout.flush()
-
-                val key = "${channel.hashCode()}_${wireName}"
-                val startTime = System.currentTimeMillis()
-                val pfd = try { context.contentResolver.openFileDescriptor(file.uri, "r") } catch (_: Exception) { null }
-
-                if (pfd != null) {
-                    pfd.use { d ->
-                        FileInputStream(d.fileDescriptor).channel.use { fc ->
-                            var pos = 0L
-                            while (pos < file.sizeBytes) {
-                                val toSend = minOf(CHUNK_SIZE.toLong(), file.sizeBytes - pos)
-                                val n = fc.transferTo(pos, toSend, channel)
-                                if (n <= 0) break
-                                pos += n
-                                val elapsed = (System.currentTimeMillis() - startTime).coerceAtLeast(1) / 1000.0
-                                aggregator.update(FileProgressItem(key, file.name, file.sizeBytes, pos, pos / elapsed))
-                            }
-                        }
+            try {
+                aggregator.setConnecting(false)
+                val results = groups.map { group ->
+                    async(Dispatchers.IO) {
+                        sendGroup(
+                            sessionId = sessionId,
+                            hostIp = hostIp,
+                            port = port,
+                            totalFiles = files.size,
+                            totalBytes = totalBytes,
+                            files = group,
+                            options = options,
+                            completedKeys = completedKeys,
+                        )
                     }
-                } else {
-                    context.contentResolver.openInputStream(file.uri)?.buffered(CHUNK_SIZE)?.use { input ->
-                        val buffer = ByteArray(CHUNK_SIZE)
-                        var sent = 0L
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            dout.write(buffer, 0, read)
-                            sent += read
-                            val elapsed = (System.currentTimeMillis() - startTime).coerceAtLeast(1) / 1000.0
-                            aggregator.update(FileProgressItem(key, file.name, file.sizeBytes, sent, sent / elapsed))
-                        }
-                    } ?: throw java.io.IOException("Could not open ${file.name}")
-                    dout.flush()
+                }.map { deferred ->
+                    try {
+                        deferred.await()
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (t: Throwable) {
+                        lastError = t
+                        false
+                    }
                 }
-                aggregator.update(FileProgressItem(key, file.name, file.sizeBytes, file.sizeBytes, 0.0, isComplete = true), force = true)
+
+                if (results.all { it } && completedKeys.size >= files.size) {
+                    aggregator.markCompleted()
+                    return@coroutineScope true
+                }
+            } catch (c: CancellationException) {
+                registry.cancel(sessionId)
+                aggregator.setError("Cancelled")
+                return@coroutineScope false
+            } catch (t: Throwable) {
+                lastError = t
             }
+
+            if (registry.isCancelled(sessionId)) {
+                aggregator.setError("Cancelled")
+                return@coroutineScope false
+            }
+
+            if (attempt < RelayProtocol.MAX_SESSION_RETRIES && completedKeys.size < files.size) {
+                delay(RelayProtocol.CONNECT_RETRY_BASE_MS * attempt * 2)
+            }
+        }
+
+        val finalMsg = if (registry.isCancelled(sessionId)) "Cancelled" else (lastError?.message ?: "Transfer interrupted")
+        aggregator.setError(finalMsg)
+        false
+    }
+
+    /** Sends queued cart over an already-accepted MODE_PULL_V2 socket channel (cancelable via [registry]!). */
+    fun pushOverAcceptedChannel(
+        sessionId: String,
+        channel: SocketChannel,
+        files: List<SendableFile>,
+        verifyChecksum: Boolean,
+        allowResume: Boolean,
+    ): Boolean {
+        if (files.isEmpty()) return false
+        registry.markActive(sessionId)
+        registry.register(sessionId, channel)
+
+        val totalBytes = files.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+        val initialItems = files.map {
+            FileProgressItem(key = it.wirePath, name = it.name, totalBytes = it.sizeBytes.coerceAtLeast(0L))
+        }
+        aggregator.startSession(sessionId, files.size, totalBytes, initialItems)
+        val completedKeys = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+        val streamNow = activeStreams.incrementAndGet()
+        onStreamCountChanged(streamNow)
+        return try {
+            val dout = DataOutputStream(BufferedOutputStream(channel.socket().getOutputStream(), RelayProtocol.CHUNK_BYTES))
+            dout.writeUTF(sessionId)
+            writeFilesV2(
+                sessionId = sessionId,
+                channel = channel,
+                dout = dout,
+                totalFiles = files.size,
+                totalBytes = totalBytes,
+                files = files,
+                options = TransferOptions(verifyChecksum, allowResume),
+                completedKeys = completedKeys,
+            )
+            if (completedKeys.size >= files.size) {
+                aggregator.markCompleted()
+                true
+            } else {
+                aggregator.setError("Incomplete transfer")
+                false
+            }
+        } catch (t: Throwable) {
+            aggregator.setError(if (registry.isCancelled(sessionId)) "Cancelled" else (t.message ?: "Pull response failed"))
+            false
+        } finally {
+            registry.unregister(sessionId, channel)
+            onStreamCountChanged(activeStreams.decrementAndGet().coerceAtLeast(0))
+        }
+    }
+
+    private fun sendGroup(
+        sessionId: String,
+        hostIp: String,
+        port: Int,
+        totalFiles: Int,
+        totalBytes: Long,
+        files: List<SendableFile>,
+        options: TransferOptions,
+        completedKeys: MutableSet<String>,
+    ): Boolean {
+        if (registry.isCancelled(sessionId)) return false
+        val streamNow = activeStreams.incrementAndGet()
+        onStreamCountChanged(streamNow)
+        var channel: SocketChannel? = null
+        return try {
+            channel = openSocketChannelBounded(hostIp, port)
+            registry.register(sessionId, channel)
+            val dout = DataOutputStream(BufferedOutputStream(channel.socket().getOutputStream(), RelayProtocol.CHUNK_BYTES))
+            dout.writeByte(RelayProtocol.MODE_PUSH_V2.toInt())
+            dout.writeUTF(sessionId)
+            writeFilesV2(sessionId, channel, dout, totalFiles, totalBytes, files, options, completedKeys)
             true
         } catch (t: Throwable) {
-            aggregator.setError(t.message ?: "Transfer failed")
+            if (!registry.isCancelled(sessionId)) throw t
             false
+        } finally {
+            channel?.let {
+                registry.unregister(sessionId, it)
+                runCatching { it.close() }
+            }
+            onStreamCountChanged(activeStreams.decrementAndGet().coerceAtLeast(0))
         }
+    }
+
+    private fun writeFilesV2(
+        sessionId: String,
+        channel: SocketChannel,
+        dout: DataOutputStream,
+        totalFiles: Int,
+        totalBytes: Long,
+        files: List<SendableFile>,
+        options: TransferOptions,
+        completedKeys: MutableSet<String>,
+    ) {
+        val din = DataInputStream(BufferedInputStream(channel.socket().getInputStream(), 4096))
+        dout.writeInt(totalFiles)
+        dout.writeLong(totalBytes)
+        dout.writeInt(files.size)
+        dout.writeByte(if (options.verifyChecksum) 1 else 0)
+        dout.writeByte(if (options.allowResume) 1 else 0)
+        dout.flush()
+
+        for (file in files) {
+            if (registry.isCancelled(sessionId)) throw IOException("Cancelled")
+            val key = file.wirePath
+            val size = file.sizeBytes.coerceAtLeast(0L)
+            dout.writeUTF(key)
+            dout.writeLong(size)
+            dout.flush()
+
+            val resumeStatus = din.readByte()
+            val resumeOffset = din.readLong().coerceIn(0L, size)
+            val startTime = System.currentTimeMillis()
+            val crc = CRC32()
+            var sent = 0L
+
+            aggregator.updateItem(
+                FileProgressItem(
+                    key = key,
+                    name = file.name,
+                    totalBytes = size,
+                    transferredBytes = resumeOffset,
+                    resumedFromBytes = resumeOffset,
+                    status = if (resumeOffset > 0L) FileTransferStatus.RESUMING else FileTransferStatus.TRANSFERRING,
+                ),
+                force = true,
+            )
+
+            try {
+                openInputStream(file.uri).use { raw ->
+                    BufferedInputStream(raw, RelayProtocol.CHUNK_BYTES).use { input ->
+                        val buffer = ByteArray(RelayProtocol.CHUNK_BYTES)
+                        // If resuming with checksum, hash prefix bytes so CRC matches receiver's full file CRC.
+                        if (resumeOffset > 0L) {
+                            var skipped = 0L
+                            while (skipped < resumeOffset) {
+                                if (registry.isCancelled(sessionId)) throw IOException("Cancelled")
+                                val toRead = minOf(buffer.size.toLong(), resumeOffset - skipped).toInt()
+                                val n = input.read(buffer, 0, toRead)
+                                if (n <= 0) throw IOException("Unexpected EOF while resuming ${file.name}")
+                                if (options.verifyChecksum) crc.update(buffer, 0, n)
+                                skipped += n
+                            }
+                            sent = skipped
+                        }
+
+                        if (resumeStatus != RelayProtocol.RESUME_ALREADY_DONE) {
+                            while (sent < size) {
+                                if (registry.isCancelled(sessionId)) throw IOException("Cancelled")
+                                val toRead = minOf(buffer.size.toLong(), size - sent).toInt()
+                                val n = input.read(buffer, 0, toRead)
+                                if (n <= 0) throw IOException("Source ended early for ${file.name}")
+                                dout.write(buffer, 0, n)
+                                if (options.verifyChecksum) crc.update(buffer, 0, n)
+                                sent += n
+                                val elapsed = ((System.currentTimeMillis() - startTime).coerceAtLeast(1L)) / 1000.0
+                                aggregator.updateItem(
+                                    FileProgressItem(
+                                        key = key,
+                                        name = file.name,
+                                        totalBytes = size,
+                                        transferredBytes = sent,
+                                        resumedFromBytes = resumeOffset,
+                                        speedBytesPerSec = (sent - resumeOffset) / elapsed,
+                                        status = FileTransferStatus.TRANSFERRING,
+                                    )
+                                )
+                            }
+                            dout.flush()
+                        }
+                    }
+                }
+
+                dout.writeLong(if (options.verifyChecksum) crc.value else 0L)
+                dout.flush()
+
+                aggregator.updateItem(
+                    FileProgressItem(
+                        key = key,
+                        name = file.name,
+                        totalBytes = size,
+                        transferredBytes = size,
+                        resumedFromBytes = resumeOffset,
+                        status = FileTransferStatus.VERIFYING,
+                    ),
+                    force = true,
+                )
+
+                val ack = din.readByte()
+                if (ack != RelayProtocol.ACK_OK) {
+                    val reason = if (ack == RelayProtocol.ACK_CHECKSUM_FAIL) "Checksum verification failed" else "Receiver write error"
+                    throw IOException("$reason for ${file.name}")
+                }
+
+                completedKeys.add(key)
+                aggregator.updateItem(
+                    FileProgressItem(
+                        key = key,
+                        name = file.name,
+                        totalBytes = size,
+                        transferredBytes = size,
+                        resumedFromBytes = resumeOffset,
+                        isComplete = true,
+                        verified = options.verifyChecksum,
+                        status = FileTransferStatus.VERIFIED,
+                    ),
+                    force = true,
+                )
+            } catch (t: Throwable) {
+                aggregator.updateItem(
+                    FileProgressItem(
+                        key = key,
+                        name = file.name,
+                        totalBytes = size,
+                        transferredBytes = sent,
+                        resumedFromBytes = resumeOffset,
+                        status = if (registry.isCancelled(sessionId)) FileTransferStatus.CANCELLED else FileTransferStatus.FAILED,
+                        error = t.message,
+                    ),
+                    force = true,
+                )
+                throw t
+            }
+        }
+    }
+
+    private fun openInputStream(uri: Uri): InputStream {
+        return context.contentResolver.openInputStream(uri)
+            ?: throw IOException("Could not open $uri")
     }
 }

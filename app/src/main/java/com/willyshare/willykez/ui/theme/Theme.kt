@@ -18,9 +18,6 @@ import com.willyshare.willykez.data.PaletteStyleOpt
 import com.willyshare.willykez.data.ThemeMode
 import com.willyshare.willykez.data.ThemeState
 
-/** Ambient settings screens read to decide whether/how to render background decoration -
- *  the ambient dot-mesh wash, its motion, and shading strength - without every screen needing
- *  its own copy of [ThemeState]. */
 data class SparkAmbiance(
     val useGradient: Boolean,
     val animate: Boolean,
@@ -44,9 +41,6 @@ private fun PaletteStyleOpt.toKolor(): PaletteStyle = when (this) {
     PaletteStyleOpt.CONTENT -> PaletteStyle.Content
 }
 
-/** First hex of a possibly-pipe-separated custom seed ("triplet" mode only uses the primary
- *  for scheme generation here - the secondary/tertiary hints aren't used by material-kolor's
- *  single-seed API, so a triplet still produces a coherent single-seed scheme). */
 private fun parseSeed(hex: String): Color? {
     val first = hex.substringBefore('|')
     return runCatching {
@@ -61,17 +55,35 @@ private fun ThemeState.resolveIsDark(systemDark: Boolean): Boolean = when (theme
     ThemeMode.DARK, ThemeMode.BLACK -> true
 }
 
-/** Pushes background/surface toward true black for [ThemeMode.BLACK] (an OLED-friendly mode) -
- *  everything else in the generated scheme is left alone so accents/contrast stay correct. */
-private fun ColorScheme.crushToBlack(): ColorScheme = copy(
-    background = Color.Black,
-    surface = Color.Black,
-    surfaceContainerLowest = Color.Black,
-    surfaceContainerLow = Color(0xFF0A0A0A),
-    surfaceContainer = Color(0xFF101010),
-    surfaceContainerHigh = Color(0xFF161616),
-    surfaceContainerHighest = Color(0xFF1C1C1C),
-)
+private fun ColorScheme.tuneSurfaces(isDark: Boolean, isBlack: Boolean): ColorScheme = when {
+    isBlack -> copy(
+        background = Color.Black,
+        surface = Color.Black,
+        surfaceContainerLowest = Color.Black,
+        surfaceContainerLow = Color(0xFF0A0D10),
+        surfaceContainer = Color(0xFF11161C),
+        surfaceContainerHigh = Color(0xFF182028),
+        surfaceContainerHighest = Color(0xFF202A35),
+    )
+    isDark -> copy(
+        background = DarkCanvas,
+        surface = DarkCanvas,
+        surfaceContainerLowest = DarkCanvas,
+        surfaceContainerLow = DarkSurfaceLow,
+        surfaceContainer = DarkSurface,
+        surfaceContainerHigh = DarkSurfaceHigh,
+        surfaceContainerHighest = DarkSurfaceHighest,
+    )
+    else -> copy(
+        background = LightCanvas,
+        surface = LightCanvas,
+        surfaceContainerLowest = LightSurfaceLow,
+        surfaceContainerLow = LightSurfaceLow,
+        surfaceContainer = LightSurface,
+        surfaceContainerHigh = LightSurfaceHigh,
+        surfaceContainerHighest = LightSurfaceHighest,
+    )
+}
 
 @Composable
 fun SparkTheme(themeState: ThemeState, content: @Composable () -> Unit) {
@@ -79,7 +91,7 @@ fun SparkTheme(themeState: ThemeState, content: @Composable () -> Unit) {
     val isDark = themeState.resolveIsDark(systemDark)
     val context = LocalContext.current
 
-    val colorScheme: ColorScheme = when (themeState.colorSource) {
+    val rawScheme: ColorScheme = when (themeState.colorSource) {
         ColorSource.MATERIAL_YOU -> {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 if (isDark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
@@ -96,7 +108,10 @@ fun SparkTheme(themeState: ThemeState, content: @Composable () -> Unit) {
             val seed = CuratedSeeds[themeState.colorSource] ?: DefaultSeed
             rememberDynamicColorScheme(seed, isDark = isDark, style = themeState.paletteStyle.toKolor())
         }
-    }.let { if (themeState.themeMode == ThemeMode.BLACK) it.crushToBlack() else it }
+    }
+
+    // Apply tuned obsidian-slate / porcelain surfaces only for non-Material-You or when desired for visual polish
+    val colorScheme = rawScheme.tuneSurfaces(isDark = isDark, isBlack = themeState.themeMode == ThemeMode.BLACK)
 
     val ambiance = SparkAmbiance(
         useGradient = themeState.useGradient,

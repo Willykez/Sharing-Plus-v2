@@ -2,8 +2,10 @@
 
 package com.willyshare.willykez.ui.screens
 
-import android.net.Uri
-import androidx.compose.foundation.clickable
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -14,38 +16,33 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.GridView
-import androidx.compose.material.icons.filled.RadioButtonUnchecked
-import androidx.compose.material.icons.filled.RemoveDone
-import androidx.compose.material.icons.filled.Sort
+import androidx.compose.material.icons.filled.SdCard
 import androidx.compose.material.icons.filled.Storage
-import androidx.compose.material.icons.filled.ViewList
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -54,308 +51,280 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.willyshare.willykez.core.formatBytes
 import com.willyshare.willykez.net.LocalFileNode
 import com.willyshare.willykez.ui.PulseViewModel
 import com.willyshare.willykez.ui.components.EmptyState
 import com.willyshare.willykez.ui.components.FilePreviewOverlay
 import com.willyshare.willykez.ui.components.FileThumbnail
 import com.willyshare.willykez.ui.components.SparkCard
-import com.willyshare.willykez.ui.components.formatBytes
+import com.willyshare.willykez.ui.theme.BeaconColors
+import com.willyshare.willykez.util.FileOpener
 import java.io.File
 
-private enum class BrowseSortOption(val label: String) {
-    NAME_ASC("Name"),
-    NEWEST("Newest first"),
-    OLDEST("Oldest first"),
-    LARGEST("Largest first"),
-    SMALLEST("Smallest first"),
-}
-
-private enum class BrowseViewMode { LIST, GRID }
-
-/** Folders always come first (and stay name-sorted, since "newest/largest folder" isn't a
- *  meaningful concept the way it is for a file) - the chosen sort only reorders the files. */
-private fun List<LocalFileNode>.sortedFor(option: BrowseSortOption): List<LocalFileNode> {
-    val (folders, files) = partition { it.isDirectory }
-    val sortedFiles = when (option) {
-        BrowseSortOption.NAME_ASC -> files.sortedBy { it.name.lowercase() }
-        BrowseSortOption.NEWEST -> files.sortedByDescending { it.lastModified }
-        BrowseSortOption.OLDEST -> files.sortedBy { it.lastModified }
-        BrowseSortOption.LARGEST -> files.sortedByDescending { it.sizeBytes }
-        BrowseSortOption.SMALLEST -> files.sortedBy { it.sizeBytes }
-    }
-    return folders.sortedBy { it.name.lowercase() } + sortedFiles
-}
-
-/** Best-effort category from a bare filesystem extension, for thumbnail/icon purposes only -
- *  the folder browser has no MediaStore category the way the picker does. */
-private fun categoryForNode(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
-    "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif" -> "Photos"
-    "mp4", "mkv", "webm", "3gp", "mov", "avi", "m4v" -> "Videos"
-    "mp3", "wav", "ogg", "m4a", "flac", "aac", "opus" -> "Audio"
-    "apk" -> "Apps"
-    "zip", "rar", "7z", "tar", "gz" -> "Archive"
-    else -> "Documents"
-}
-
-private fun LocalFileNode.thumbnailSource(): String = Uri.fromFile(File(path)).toString()
-
 @Composable
-fun BrowseScreen(viewModel: PulseViewModel, onBack: () -> Unit, onDone: () -> Unit) {
+fun BrowseScreen(
+    viewModel: PulseViewModel,
+    onBack: () -> Unit,
+    onDone: () -> Unit,
+) {
+    val context = LocalContext.current
     val pathStack by viewModel.browsePathStack.collectAsState()
-    val entriesRaw by viewModel.browseEntries.collectAsState()
+    val entries by viewModel.browseEntries.collectAsState()
     val loading by viewModel.browseLoading.collectAsState()
     val selectedFiles by viewModel.browseSelectedFiles.collectAsState()
     val selectedFolders by viewModel.browseSelectedFolders.collectAsState()
-    val summary by viewModel.browseSelectionSummary.collectAsState()
+    val selectionSummary by viewModel.browseSelectionSummary.collectAsState()
 
-    var sortOption by remember { mutableStateOf(BrowseSortOption.NAME_ASC) }
-    var viewMode by remember { mutableStateOf(BrowseViewMode.LIST) }
-    var showSortMenu by remember { mutableStateOf(false) }
     var previewNode by remember { mutableStateOf<LocalFileNode?>(null) }
 
-    val entries = entriesRaw.sortedFor(sortOption)
-    val allSelectedHere = entries.isNotEmpty() && entries.all {
-        if (it.isDirectory) it.path in selectedFolders else it.path in selectedFiles
-    }
+    BackHandler { onBack() }
 
-    // Internal storage's real path ends in ".../0" (the Android user-profile id) - falling
-    // back to the raw last path segment for a breadcrumb label would show a bare "0" instead
-    // of "Internal storage", so the top-level segment always prefers the matching
-    // StorageRoot's human label.
-    fun labelFor(index: Int): String {
-        val seg = pathStack[index]
-        if (index == 0) {
-            viewModel.storageRoots.firstOrNull { it.path == seg }?.let { return it.label }
-        }
-        return seg.substringAfterLast('/').ifBlank { "Storage" }
+    previewNode?.let { node ->
+        val category = inferCategory(node.name)
+        FilePreviewOverlay(
+            source = "file://${node.path}",
+            category = category,
+            name = node.name,
+            onDismiss = { previewNode = null },
+            onOpenWith = { FileOpener.open(context, node.path, node.name) },
+        )
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
         TopAppBar(
-            title = { Text(if (pathStack.isEmpty()) "Browse" else labelFor(pathStack.lastIndex)) },
-            navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") } },
+            colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
+            title = {
+                Text(
+                    if (pathStack.isEmpty()) "Storage explorer" else File(pathStack.last()).name.ifBlank { "Storage" },
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            navigationIcon = {
+                IconButton(onClick = onBack, modifier = Modifier.testTag("browse_back_button")) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                }
+            },
             actions = {
                 if (pathStack.isNotEmpty() && entries.isNotEmpty()) {
-                    IconButton(onClick = { viewModel.setBrowseSelectionForCurrentFolder(!allSelectedHere) }) {
-                        Icon(
-                            if (allSelectedHere) Icons.Filled.RemoveDone else Icons.Filled.DoneAll,
-                            contentDescription = if (allSelectedHere) "Select none" else "Select all",
-                        )
-                    }
-                    IconButton(onClick = { viewMode = if (viewMode == BrowseViewMode.LIST) BrowseViewMode.GRID else BrowseViewMode.LIST }) {
-                        Icon(
-                            if (viewMode == BrowseViewMode.LIST) Icons.Filled.GridView else Icons.Filled.ViewList,
-                            contentDescription = "Toggle view",
-                        )
-                    }
-                    Box {
-                        IconButton(onClick = { showSortMenu = true }) {
-                            Icon(Icons.Filled.Sort, contentDescription = "Sort")
-                        }
-                        DropdownMenu(expanded = showSortMenu, onDismissRequest = { showSortMenu = false }) {
-                            BrowseSortOption.entries.forEach { option ->
-                                DropdownMenuItem(
-                                    text = { Text(option.label) },
-                                    onClick = { sortOption = option; showSortMenu = false },
-                                    trailingIcon = {
-                                        if (sortOption == option) Icon(Icons.Filled.Check, contentDescription = null)
-                                    },
-                                )
-                            }
-                        }
+                    val allSelected = entries.all { it.path in selectedFiles || it.path in selectedFolders }
+                    TextButton(
+                        onClick = { viewModel.setBrowseSelectionForCurrentFolder(!allSelected) },
+                        modifier = Modifier.testTag("browse_select_all_button"),
+                    ) {
+                        Text(if (allSelected) "None" else "All")
                     }
                 }
             },
         )
 
+        // Breadcrumbs
         if (pathStack.isNotEmpty()) {
             Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                pathStack.forEachIndexed { index, _ ->
-                    TextButton(onClick = { viewModel.browseJumpTo(index) }) {
-                        Text(labelFor(index), style = MaterialTheme.typography.labelMedium)
-                    }
-                    if (index != pathStack.lastIndex) Text("/", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                pathStack.forEachIndexed { idx, path ->
+                    FilterChip(
+                        selected = idx == pathStack.lastIndex,
+                        onClick = { viewModel.browseJumpTo(idx) },
+                        label = { Text(if (idx == 0) "Root" else File(path).name.ifBlank { "Folder" }) },
+                    )
                 }
             }
         }
 
-        previewNode?.let { node ->
-            FilePreviewOverlay(
-                source = node.thumbnailSource(), category = categoryForNode(node.name), name = node.name,
-                onDismiss = { previewNode = null },
-            )
-        }
-
-        Column(modifier = Modifier.weight(1f)) {
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when {
-                loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator()
-                }
-                pathStack.isEmpty() -> LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    items(viewModel.storageRoots, key = { it.path }) { root ->
-                        SparkCard(onClick = { viewModel.browseIntoRoot(root) }) {
-                            Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Filled.Storage, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                                Spacer(Modifier.size(12.dp))
-                                Text(root.label, modifier = Modifier.weight(1f))
+                pathStack.isEmpty() -> {
+                    LazyColumn(
+                        contentPadding = PaddingValues(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        items(viewModel.storageRoots, key = { it.path }) { root ->
+                            SparkCard(onClick = { viewModel.browseIntoRoot(root) }) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(18.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .background(BeaconColors.peerDevice.copy(alpha = 0.14f), RoundedCornerShape(14.dp)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            if (root.label.contains("SD", true)) Icons.Filled.SdCard else Icons.Filled.Storage,
+                                            contentDescription = null,
+                                            tint = BeaconColors.peerDevice,
+                                            modifier = Modifier.size(24.dp),
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(root.label, style = MaterialTheme.typography.titleMedium)
+                                        Text(
+                                            root.path,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
-                entries.isEmpty() -> EmptyState(icon = Icons.Filled.Folder, title = "Empty folder", body = "There's nothing here.")
-                viewMode == BrowseViewMode.LIST -> LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) {
-                    items(entries, key = { it.path }) { node ->
-                        BrowseListRow(
-                            node = node,
-                            selected = if (node.isDirectory) node.path in selectedFolders else node.path in selectedFiles,
-                            onToggleSelect = { if (node.isDirectory) viewModel.toggleBrowseFolder(node.path) else viewModel.toggleBrowseFile(node.path) },
-                            onOpen = { viewModel.browseInto(node) },
-                            onPreview = { previewNode = node },
-                        )
-                    }
+                loading -> {
+                    CircularProgressIndicator(
+                        color = BeaconColors.thisDevice,
+                        modifier = Modifier.align(Alignment.Center),
+                    )
                 }
-                else -> LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
-                    contentPadding = PaddingValues(12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    items(entries, key = { it.path }) { node ->
-                        BrowseGridCell(
-                            node = node,
-                            selected = if (node.isDirectory) node.path in selectedFolders else node.path in selectedFiles,
-                            onToggleSelect = { if (node.isDirectory) viewModel.toggleBrowseFolder(node.path) else viewModel.toggleBrowseFile(node.path) },
-                            onOpen = { viewModel.browseInto(node) },
-                            onPreview = { previewNode = node },
-                        )
+                entries.isEmpty() -> {
+                    EmptyState(
+                        title = "Folder is empty",
+                        body = "Go back to pick another folder or file.",
+                        icon = Icons.Filled.Folder,
+                    )
+                }
+                else -> {
+                    LazyColumn(
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 100.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(entries, key = { it.path }) { node ->
+                            val isSelected = if (node.isDirectory) node.path in selectedFolders else node.path in selectedFiles
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .combinedClickable(
+                                        onClick = {
+                                            if (node.isDirectory) viewModel.browseInto(node)
+                                            else viewModel.toggleBrowseFile(node.path)
+                                        },
+                                        onLongClick = {
+                                            if (node.isDirectory) viewModel.toggleBrowseFolder(node.path)
+                                            else previewNode = node
+                                        },
+                                    ),
+                                shape = RoundedCornerShape(16.dp),
+                                color = if (isSelected) BeaconColors.thisDevice.copy(alpha = 0.12f)
+                                else MaterialTheme.colorScheme.surfaceContainer,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isSelected) BeaconColors.thisDevice.copy(alpha = 0.45f)
+                                    else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.22f),
+                                ),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    if (node.isDirectory) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(46.dp)
+                                                .background(BeaconColors.peerDevice.copy(alpha = 0.14f), RoundedCornerShape(12.dp)),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Icon(Icons.Filled.Folder, contentDescription = null, tint = BeaconColors.peerDevice, modifier = Modifier.size(24.dp))
+                                        }
+                                    } else {
+                                        FileThumbnail(
+                                            source = "file://${node.path}",
+                                            category = inferCategory(node.name),
+                                            selected = isSelected,
+                                            modifier = Modifier.size(46.dp).clip(RoundedCornerShape(11.dp)),
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(node.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            if (node.isDirectory) "Tap to open · hold to select folder" else formatBytes(node.sizeBytes),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            if (node.isDirectory) viewModel.toggleBrowseFolder(node.path)
+                                            else viewModel.toggleBrowseFile(node.path)
+                                        },
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(24.dp)
+                                                .background(
+                                                    if (isSelected) BeaconColors.thisDevice else MaterialTheme.colorScheme.surfaceContainerHighest,
+                                                    CircleShape,
+                                                ),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            if (isSelected) {
+                                                Icon(Icons.Filled.Check, contentDescription = "Selected", tint = Color(0xFF06201D), modifier = Modifier.size(15.dp))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
 
-        if (summary.first > 0) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(16.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+        AnimatedVisibility(visible = selectionSummary.first > 0) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, BeaconColors.thisDevice.copy(alpha = 0.32f)),
+                tonalElevation = 8.dp,
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                Text("${summary.first} selected \u00b7 ${formatBytes(summary.second)}", style = MaterialTheme.typography.bodyMedium)
-                Button(onClick = onDone) { Text("Done") }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("${selectionSummary.first} selected", style = MaterialTheme.typography.titleMedium)
+                        Text(formatBytes(selectionSummary.second), style = MaterialTheme.typography.bodySmall, color = BeaconColors.thisDevice)
+                    }
+                    TextButton(onClick = { viewModel.clearBrowseSelection() }, modifier = Modifier.testTag("browse_clear_button")) {
+                        Text("Clear")
+                    }
+                    Button(
+                        onClick = onDone,
+                        colors = ButtonDefaults.buttonColors(containerColor = BeaconColors.thisDevice, contentColor = Color(0xFF06201D)),
+                        modifier = Modifier.height(48.dp).testTag("browse_done_button"),
+                    ) {
+                        Text("Use selected")
+                    }
+                }
             }
         }
     }
 }
 
-@Composable
-private fun BrowseListRow(
-    node: LocalFileNode,
-    selected: Boolean,
-    onToggleSelect: () -> Unit,
-    onOpen: () -> Unit,
-    onPreview: () -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        IconButton(onClick = onToggleSelect) {
-            Icon(
-                if (selected) Icons.Filled.CheckCircle else Icons.Filled.RadioButtonUnchecked,
-                contentDescription = "Select",
-                tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        if (node.isDirectory) {
-            Row(
-                modifier = Modifier.weight(1f).padding(vertical = 6.dp).clickable(onClick = onOpen),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(Icons.Filled.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(22.dp))
-                Spacer(Modifier.size(12.dp))
-                Text(node.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        } else {
-            Row(
-                modifier = Modifier.weight(1f).padding(vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                FileThumbnail(
-                    source = node.thumbnailSource(),
-                    category = categoryForNode(node.name),
-                    onClick = onToggleSelect,
-                    onLongClick = onPreview,
-                    modifier = Modifier.size(40.dp),
-                )
-                Spacer(Modifier.size(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(node.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(formatBytes(node.sizeBytes), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-        }
-    }
-}
-
-/** Folders: tap opens, long-press selects. Files: tap selects, long-press previews - mirrors
- *  how a typical file manager's grid behaves, since there's no separate checkbox affordance
- *  once everything is a square tile. */
-@Composable
-private fun BrowseGridCell(
-    node: LocalFileNode,
-    selected: Boolean,
-    onToggleSelect: () -> Unit,
-    onOpen: () -> Unit,
-    onPreview: () -> Unit,
-) {
-    Column {
-        Box {
-            if (node.isDirectory) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .size(110.dp)
-                        .background(MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.shapes.small)
-                        .combinedClickable(onClick = onOpen, onLongClick = onToggleSelect),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(Icons.Filled.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(32.dp))
-                }
-            } else {
-                FileThumbnail(
-                    source = node.thumbnailSource(),
-                    category = categoryForNode(node.name),
-                    selected = selected,
-                    onClick = onToggleSelect,
-                    onLongClick = onPreview,
-                    modifier = Modifier.fillMaxWidth().size(110.dp),
-                )
-            }
-            if (selected) {
-                Box(
-                    modifier = Modifier
-                        .padding(4.dp)
-                        .size(20.dp)
-                        .align(Alignment.TopEnd)
-                        .background(MaterialTheme.colorScheme.primary, CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(Icons.Filled.Check, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(14.dp))
-                }
-            }
-        }
-        Text(
-            node.name,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(top = 4.dp),
-        )
-    }
+private fun inferCategory(name: String): String = when {
+    name.endsWith(".jpg", true) || name.endsWith(".jpeg", true) || name.endsWith(".png", true) || name.endsWith(".webp", true) -> "photo"
+    name.endsWith(".mp4", true) || name.endsWith(".mov", true) || name.endsWith(".mkv", true) -> "video"
+    name.endsWith(".mp3", true) || name.endsWith(".m4a", true) || name.endsWith(".wav", true) || name.endsWith(".flac", true) -> "audio"
+    name.endsWith(".apk", true) -> "app"
+    name.endsWith(".zip", true) || name.endsWith(".rar", true) || name.endsWith(".7z", true) -> "archive"
+    else -> "doc"
 }

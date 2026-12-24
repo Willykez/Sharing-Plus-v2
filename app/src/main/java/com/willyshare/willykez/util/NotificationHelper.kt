@@ -6,19 +6,22 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import com.willyshare.willykez.MainActivity
 import com.willyshare.willykez.R
-import com.willyshare.willykez.net.TransferProgress
+import com.willyshare.willykez.core.TransferProgress
+import com.willyshare.willykez.core.etaSeconds
+import com.willyshare.willykez.core.formatDuration
+import java.util.Locale
 import kotlin.math.roundToInt
 
 object NotificationHelper {
     const val TRANSFER_CHANNEL_ID = "spark_transfers"
     const val EVENTS_CHANNEL_ID = "spark_events"
-
-    /** Fixed ID shared by the foreground service notification, so progress updates replace it in place. */
     const val FOREGROUND_NOTIFICATION_ID = 4200
     private const val EVENT_NOTIFICATION_ID_BASE = 5000
     private var eventIdCounter = 0
@@ -41,27 +44,29 @@ object NotificationHelper {
                     EVENTS_CHANNEL_ID,
                     "Connections & received files",
                     NotificationManager.IMPORTANCE_DEFAULT,
-                ).apply { description = "Peer connected, and files finished receiving" },
+                ).apply { description = "Peer connected and completed transfers" },
             )
         }
     }
 
-    private fun openAppIntent(context: Context): PendingIntent {
-        val intent = MainActivity.newIntent(context)
-        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        return PendingIntent.getActivity(context, 0, intent, flags)
-    }
+    private fun openAppIntent(context: Context): PendingIntent = PendingIntent.getActivity(
+        context,
+        0,
+        MainActivity.newIntent(context),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
 
     private fun cancelActionIntent(context: Context): PendingIntent {
-        val intent = Intent(context, com.willyshare.willykez.util.TransferCancelReceiver::class.java)
-            .setAction(com.willyshare.willykez.util.TransferCancelReceiver.ACTION_CANCEL)
+        val intent = Intent(context, TransferCancelReceiver::class.java)
+            .setAction(TransferCancelReceiver.ACTION_CANCEL)
         return PendingIntent.getBroadcast(
-            context, 0, intent,
+            context,
+            0,
+            intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
     }
 
-    /** The persistent "keep-alive" notification shown while listening or transferring. */
     fun buildIdleListeningNotification(context: Context): Notification {
         ensureChannels(context)
         return NotificationCompat.Builder(context, TRANSFER_CHANNEL_ID)
@@ -76,30 +81,23 @@ object NotificationHelper {
 
     fun buildProgressNotification(context: Context, isSending: Boolean, progress: TransferProgress): Notification {
         ensureChannels(context)
-        val percent = if (progress.overallTotal > 0) {
-            ((progress.overallBytes.toDouble() / progress.overallTotal) * 100).roundToInt()
-        } else 0
-        val filesDone = progress.files.count { it.isComplete }
+        val percent = progress.percent
+        val filesDone = progress.completedFileCount
         val filesTotal = progress.files.size
-        val title = if (isSending) "Sending files\u2026" else "Receiving files\u2026"
-        val speedMb = progress.overallSpeed / (1024 * 1024)
-        // NOTE: the literal '%' after $percent must never sit inside a .format() call -
-        // Kotlin's .format() runs Java's Formatter over the WHOLE interpolated string, so
-        // the stray '%' + space was read as a numeric flag, then choked on '\u2022'
-        // (bullet) as an invalid conversion character (UnknownFormatConversionException),
-        // crashing on every progress tick since this fires from a main-thread StateFlow
-        // collector with no try/catch around it. Fix: format the speed value on its own
-        // first, then interpolate into the final string with no further .format() pass.
-        val speedText = "%.1f".format(speedMb)
-        // Same rule applies to the file-count/ETA additions below - every numeric piece gets
-        // formatted into its own String first, then only plain string concatenation touches
-        // the final notification text.
+        val title = when {
+            progress.isComplete -> if (isSending) "Sent $filesTotal files" else "Received $filesTotal files"
+            progress.activeAttempt > 1 -> "Reconnecting (${progress.activeAttempt}/${progress.maxAttempts})…"
+            isSending -> "Sending files…"
+            else -> "Receiving files…"
+        }
+        val speedMb = (progress.overallSpeed / (1024.0 * 1024.0)).coerceAtLeast(0.0)
+        val speedText = String.format(Locale.US, "%.1f", speedMb)
         val text = buildString {
             append("$percent% \u2022 $speedText MB/s")
-            if (filesTotal > 0) append(" \u2022 $filesDone/$filesTotal files")
-            val etaSecs = com.willyshare.willykez.ui.components.etaSeconds(progress.overallBytes, progress.overallTotal, progress.overallSpeed)
-            if (etaSecs != null) {
-                val etaText = com.willyshare.willykez.ui.components.formatDuration(etaSecs)
+            if (filesTotal > 0) append(" \u2022 $filesDone/$filesTotal")
+            val eta = etaSeconds(progress.overallBytes, progress.overallTotal, progress.overallSpeed)
+            if (eta != null && eta > 0L) {
+                val etaText = formatDuration(eta)
                 if (etaText.isNotEmpty()) append(" \u2022 $etaText left")
             }
         }
@@ -107,28 +105,28 @@ object NotificationHelper {
             .setContentTitle(title)
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_notification_spark)
-            .setOngoing(true)
+            .setOngoing(!progress.isComplete)
             .setOnlyAlertOnce(true)
-            .setProgress(100, percent, false)
+            .setProgress(100, percent, progress.isConnecting)
             .setContentIntent(openAppIntent(context))
             .addAction(R.drawable.ic_notification_spark, "Cancel", cancelActionIntent(context))
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
     }
 
-    /** Updates the shared foreground-notification slot with fresh progress (works even outside the service).
-     *  Guardrail: this fires on every progress tick from a main-thread StateFlow collector in
-     *  PulseViewModel's init{} - any bad notification state here (malformed string, missing
-     *  icon, thrown builder exception) must never propagate into a process crash. Swallow and
-     *  drop that single tick instead; the next tick will simply try again. */
     fun updateProgress(context: Context, isSending: Boolean, progress: TransferProgress) {
         if (!hasPostPermission(context)) return
-        try {
+        runCatching {
             NotificationManagerCompat.from(context)
                 .notify(FOREGROUND_NOTIFICATION_ID, buildProgressNotification(context, isSending, progress))
-        } catch (_: Throwable) {
-            // Deliberately swallowed - see guardrail note above. A dropped progress-notification
-            // tick is harmless; a crashed transfer is not.
+        }
+    }
+
+    fun restoreIdleListening(context: Context) {
+        if (!hasPostPermission(context)) return
+        runCatching {
+            NotificationManagerCompat.from(context)
+                .notify(FOREGROUND_NOTIFICATION_ID, buildIdleListeningNotification(context))
         }
     }
 
@@ -145,16 +143,16 @@ object NotificationHelper {
             .setContentIntent(openAppIntent(context))
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .build()
-        NotificationManagerCompat.from(context).notify(nextEventId(), notification)
+        runCatching { NotificationManagerCompat.from(context).notify(nextEventId(), notification) }
     }
 
-    /** Posted when a file finishes writing to disk; tapping it opens the file with the system chooser. */
     fun notifyFileReceived(context: Context, fileName: String) {
         if (!hasPostPermission(context)) return
         ensureChannels(context)
-        val intent = MainActivity.newIntent(context)
         val pendingIntent = PendingIntent.getActivity(
-            context, fileName.hashCode(), intent,
+            context,
+            fileName.hashCode(),
+            MainActivity.newIntent(context),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val notification = NotificationCompat.Builder(context, EVENTS_CHANNEL_ID)
@@ -165,16 +163,16 @@ object NotificationHelper {
             .setContentIntent(pendingIntent)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .build()
-        NotificationManagerCompat.from(context).notify(nextEventId(), notification)
+        runCatching { NotificationManagerCompat.from(context).notify(nextEventId(), notification) }
     }
 
     private fun nextEventId(): Int = EVENT_NOTIFICATION_ID_BASE + (eventIdCounter++ % 500)
 
     private fun hasPostPermission(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
-        return androidx.core.content.ContextCompat.checkSelfPermission(
+        return ContextCompat.checkSelfPermission(
             context,
             android.Manifest.permission.POST_NOTIFICATIONS,
-        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) == PackageManager.PERMISSION_GRANTED
     }
 }
